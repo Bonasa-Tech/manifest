@@ -1,0 +1,115 @@
+# Harmonic Manifest FV report V2
+[check]
+max_wall_time_seconds = 3600
+
+[requested_properties.R01]
+kind = "natural_language"
+property = "Check Insert a fresh order against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51336. A complete ordered and balanced tree, fresh index and full payload yield the exact inserted contents, returned root and cache, with unrelated storage preserved."
+
+[requested_properties.R02]
+kind = "natural_language"
+property = "Check Remove an indexed order against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51375. The selected current node and deletion conditions yield the exact remaining tree, retained indexed values and preserved surrounding account data."
+
+[requested_properties.R03]
+kind = "natural_language"
+property = "Check Arithmetic bounds for admitted bids against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52323. Successful rest_remaining admission on the bid side, for a supported order type, establishes a price product below 2^128 and a rounded quote amount below 2^64. Global bids satisfy the same bounds."
+
+[requested_properties.R04]
+kind = "natural_language"
+property = "Check Successful global admission against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52350. A successful global rest_remaining call contains a successful try_to_add_to_global call on the selected global account and retains its returned admission state. For bids, the preceding arithmetic bounds also apply."
+
+[requested_properties.R05]
+kind = "natural_language"
+property = "Check Cancellation quote conversion against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52376. For any stored bid in the represented market, the cancellation refund calculation returns its exact ceiling quote amount. The invariant includes global bids. This result covers the conversion; authorization and complete cancellation effects have separate conditions."
+
+[requested_properties.R06]
+kind = "natural_language"
+property = "Check Local deposit against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51418. With valid current accounts and the specified successful transfer and event responses, credit the observed net receipt and preserve token backing with the original donation."
+
+[requested_properties.R07]
+kind = "natural_language"
+property = "Check Local withdrawal against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51526. For a valid selected seat, funded amount and specified successful transfer and event responses, obtain the exact claim debit, vault debit and recipient net receipt, preserving foreign seats."
+
+[requested_properties.R08]
+kind = "natural_language"
+property = "Check Shared global funding cycle against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51636. A current deposit, observed credit and finite funded charges satisfy recovered plus charged equals initial plus received. Final backing is conditional on the specified physical vault debit."
+
+[requested_properties.R09]
+kind = "natural_language"
+property = "Check Full global deposit withdrawal against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51687. Authorized global accounts, the specified successful request and full observed vault debit yield a zero selected deposit and preserved custody, independently of resting-order notional. Recipient effects remain supplied by the token response."
+
+[requested_properties.R10]
+kind = "natural_language"
+property = "Check Batch settlement against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52074. The specified decoding, account, batch-execution and response conditions construct the actual dispatcher outcome and final market. With the stated vault observations, backing accounts for pending transfers; when none remain, the final market and unchanged donation are fully backed. No transaction rollback is inferred."
+
+[requested_properties.R11]
+kind = "natural_language"
+property = "Check Nonrepeatable gas refunds against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52134. With a nonzero refund counter, sufficient global lamports, recipient capacity and the stated account identities, pay 5000 lamports per counted refund and clear the counter. Any number of repeated settlement calls then succeeds without changing the state."
+
+[requested_properties.R12]
+kind = "natural_language"
+property = "Check Cancellation and withdrawal recovery against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52208. With the stated authorization, account, funding and individual response conditions, construct at most one cancellation per initial owned local order plus two withdrawals. Recover the initial local claims and released reserves, preserve foreign orders and return one reusable block per cancellation."
+
+[requested_properties.R13]
+kind = "natural_language"
+property = "Check Valid cancellation hint against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51900. A current aligned order tag with the matching owner and sequence makes hinted cancellation produce the same complete result as indexed cancellation."
+
+[requested_properties.R14]
+kind = "natural_language"
+property = "Check Reject a wrong cancellation owner against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51925. A current aligned order and a different selected trader take the exact wrong-trader diagnostic and error branch, under the specified diagnostic response."
+
+[requested_properties.R15]
+kind = "natural_language"
+property = "Check Reject a wrong cancellation sequence against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51948. A current aligned order and correct trader with a different sequence take the exact wrong-sequence diagnostic and error branch, under the specified diagnostic response."
+
+[requested_properties.R16]
+kind = "natural_language"
+property = "Check Matching identity and complete state against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 51973. A current forest, selected taker, slot and account readiness give the actual finite matching history, unchanged seat keys and complete preserved values outside the touched set."
+
+[requested_properties.R17]
+kind = "natural_language"
+property = "Check Positive-fill policy gates against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52034. For an already successful actual matching report, positive fills satisfy the stated price, quantity, expiration and order-policy gates; reported base and quote totals equal the fill sums."
+
+[requested_properties.R18]
+kind = "natural_language"
+property = "Check Reverse-order placement and funded sizing against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52400. A represented market, supported non-global maker, present seat, safe comparison prices, storage and funding establish the complete reverse helper result. Capped fresh and coalesced quantities satisfy the derived integer bounds and exact funded debits. A reverse-price error preserves the market; a returned price gives the stated placement effects."
+
+[requested_properties.R19]
+kind = "natural_language"
+property = "Check Local quotation and matching agreement against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52510. For a represented book without global entries and a supplied slot, the estimator returns the finite calculated result, including its computed arithmetic errors, and preserves the native state. Under the companion history conditions, quotation agrees with the actual local fills."
+
+[requested_properties.R20]
+kind = "natural_language"
+property = "Check Global quotation and matching agreement against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52534. For the represented market, eligible selected global account, registered and funded owners, bounded base sum and specified Clock responses, the estimator returns the calculated base sum and trace. The companion comparison relates it to global matching with the same book, slot and rounding."
+
+[requested_properties.R21]
+kind = "natural_language"
+property = "Check Quote-input budget against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52723. For an incoming bid with the exact quotation trace and its established matching relation, the quote atoms consumed by matching do not exceed the supplied input budget."
+
+[requested_properties.R22]
+kind = "natural_language"
+property = "Check Quote-output target or liquidity exhaustion against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 52747. For an incoming ask whose selected base amount has been filled, positive prices and the related quotation and matching histories imply that matching reaches the quote target or exhausts the available live base liquidity."
+
+[requested_properties.R23]
+kind = "natural_language"
+property = "Check Stop quotation when the target is reached against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 53888. A complete fill whose quote charge meets or exceeds the remaining target returns the accumulated base amount without the unnecessary subtraction, provided that amount fits 64 bits. The companion case covers one base atom, two quote atoms and a remaining target of one."
+
+[requested_properties.R24]
+kind = "natural_language"
+property = "Check Local swap settlement and progress against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 53248. For the complete process_swap_core call, the stated loading, preparation, request, live liquidity, funding, range, owner, fee and successful-response conditions, including a positive computed output, construct successful execution, transfer requests, a restored seat and a represented final market. Positive output is a constructed request; recipient balances depend on the token program."
+
+[requested_properties.R25]
+kind = "natural_language"
+property = "Check Global swap settlement and progress against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 53345. For the complete process_swap_core call with initialized global accounts, the corresponding loading, preparation, request, liquidity, positive computed output, arithmetic and response conditions, plus global eligibility and grouped funding, construct successful execution and transfer requests, restore the seat and preserve the represented market. Token-program effects remain explicit external conditions."
+
+[requested_properties.R26]
+kind = "natural_language"
+property = "Check Classification of every returned swap error against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 53440. A returned ProgramError from process_swap_core has a recorded phase origin, intermediate state and successful prefix, and each recorded origin yields that error. No well-formed-market premise is required; the result does not establish termination."
+
+[requested_properties.R27]
+kind = "natural_language"
+property = "Check Exclude covered internal errors on local swaps against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 53457. Under the stated preparation, funding, liquidity, arithmetic, observation and terminal-settlement conditions, a returned local-swap error has one of the listed settlement origins. Request checks, selected fee-mint operations and external transfers remain possible sources."
+
+[requested_properties.R28]
+kind = "natural_language"
+property = "Check Exclude covered internal errors on global swaps against the current Manifest Rust implementation using the complete premises and outcomes of verification/harmonic/lean/Manifest/Results.lean at line 53552. Under the corresponding initial conditions, global eligibility, grouped funding and observations, a returned global-swap error has a listed global or settlement origin. Pending global transfers, request checks, fee-mint operations and token transfers remain possible sources."
