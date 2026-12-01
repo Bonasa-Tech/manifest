@@ -58,6 +58,7 @@ const fn e9(mut price: u64) -> Price {
 const WALLET_BASE: u64 = 100 * 100_000_000;
 const WALLET_QUOTE: u64 = 10_000 * 1_000_000;
 
+/// A flat band: lo_bp, hi_bp, levels, spread_e1, size in quote atoms.
 type BandSpec = (i16, i16, u16, u16, u64);
 
 /// Ten bids from -5% to -0.1% at 5 bps (ReverseTight) and ten asks from
@@ -69,13 +70,27 @@ const BANDS: &[BandSpec] = &[
 const TOTAL: usize = 20;
 
 fn ladder(bands: &[BandSpec]) -> Vec<u8> {
+    let shaped: Vec<ShapedBandSpec> = bands
+        .iter()
+        .map(|&(lo, hi, levels, spread, size)| (lo, hi, levels, (spread, spread), (size, size)))
+        .collect();
+    shaped_ladder(&shaped)
+}
+
+/// lo_bp, hi_bp, levels, then the spread_e1 and the size in quote atoms of
+/// the lowest and of the highest level.
+type ShapedBandSpec = (i16, i16, u16, (u16, u16), (u64, u64));
+
+fn shaped_ladder(bands: &[ShapedBandSpec]) -> Vec<u8> {
     let mut b = vec![2, bands.len() as u8, 0, 0];
     for &(lo, hi, levels, spread, size) in bands {
         b.extend_from_slice(&lo.to_le_bytes());
         b.extend_from_slice(&hi.to_le_bytes());
         b.extend_from_slice(&levels.to_le_bytes());
-        b.extend_from_slice(&spread.to_le_bytes());
-        b.extend_from_slice(&size.to_le_bytes());
+        b.extend_from_slice(&spread.0.to_le_bytes());
+        b.extend_from_slice(&spread.1.to_le_bytes());
+        b.extend_from_slice(&size.0.to_le_bytes());
+        b.extend_from_slice(&size.1.to_le_bytes());
     }
     b
 }
@@ -433,6 +448,10 @@ async fn order_indices(f: &mut Fixture, trader: &Pubkey) -> Vec<u32> {
 
 impl Fixture {
     async fn open(&mut self, bands: &[BandSpec]) -> Opened {
+        self.open_ladder(&ladder(bands)).await
+    }
+
+    async fn open_ladder(&mut self, ladder: &[u8]) -> Opened {
         let created_at = now(&mut self.ctx).await;
         let owner = self.owner.pubkey();
         let ix = create_position_instruction(
@@ -442,7 +461,7 @@ impl Fixture {
             &self.quote_mint,
             created_at,
             PRICE_E9,
-            &ladder(bands),
+            ladder,
         );
         send(&mut self.ctx, &[ix], &[]).await.unwrap();
         self.trading(&owner, created_at, self.owner_base, self.owner_quote)
@@ -527,8 +546,11 @@ fn all(total: usize) -> Vec<u16> {
 /// The ladder's order indices nearest the opening price first, both sides
 /// together, as the app places them.
 fn nearest_first(bands: &[BandSpec]) -> Vec<u16> {
-    let bytes = ladder(bands);
-    let (ladder, total) = Ladder::parse(&bytes).unwrap();
+    nearest_first_of(&ladder(bands))
+}
+
+fn nearest_first_of(bytes: &[u8]) -> Vec<u16> {
+    let (ladder, total) = Ladder::parse(bytes).unwrap();
     let mut ks = all(total);
     ks.sort_by_key(|&k| {
         ladder
@@ -665,6 +687,190 @@ async fn placed_orders_match_the_ladder_and_take_exactly_what_they_lock() {
     );
     assert_eq!(placed_count(&p, &rest) as usize, TOTAL);
     assert_eq!(&rest[p.ladder_len as usize..], &[0xff, 0xff, 0x0f]);
+}
+
+/// Bids from -5% to -0.1% whose sizes rise and whose spreads narrow towards
+/// the price, asks from +0.1% to +5% the other way round: 20 quote tokens
+/// and 4 bps nearest the price, 2 quote tokens and 20 bps farthest from it.
+const SHAPED: &[ShapedBandSpec] = &[
+    (-500, -10, 10, (200, 40), (2_000_000, 20_000_000)),
+    (10, 500, 10, (40, 200), (20_000_000, 2_000_000)),
+];
+
+#[test]
+fn a_bands_size_and_spread_run_in_a_straight_line_between_its_ends() {
+    let bytes = shaped_ladder(SHAPED);
+    let (l, total) = Ladder::parse(&bytes).unwrap();
+    assert_eq!(total, TOTAL);
+    let orders: Vec<_> = (0..total)
+        .map(|k| {
+            l.order(k, PRICE_E9, BASE_DECIMALS, QUOTE_DECIMALS)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let quote = |k: usize| {
+        let o = &orders[k];
+        o.base_atoms as f64 * o.price_mantissa as f64 * 10f64.powi(o.price_exponent as i32)
+    };
+    // Level i of ten takes lo + (hi - lo) · i / 9, rounded towards lo.
+    for i in 0..10usize {
+        let (bid, ask) = (&orders[i], &orders[10 + i]);
+        assert_eq!(bid.spread_e1 as usize, 200 - 160 * i / 9);
+        assert_eq!(ask.spread_e1 as usize, 40 + 160 * i / 9);
+        let step = 18_000_000 * i / 9;
+        assert!((quote(i) - (2_000_000 + step) as f64).abs() < 1_000.0);
+        assert!((quote(10 + i) - (20_000_000 - step) as f64).abs() < 1_000.0);
+    }
+    // Both ends are exact.
+    assert_eq!((orders[0].spread_e1, orders[9].spread_e1), (200, 40));
+    assert_eq!((orders[10].spread_e1, orders[19].spread_e1), (40, 200));
+
+    // A band of one level takes the low end's values.
+    let bytes = shaped_ladder(&[(10, 500, 1, (40, 200), (20_000_000, 2_000_000))]);
+    let (l, _) = Ladder::parse(&bytes).unwrap();
+    let o = l
+        .order(0, PRICE_E9, BASE_DECIMALS, QUOTE_DECIMALS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(o.spread_e1, 40);
+    let quote = o.base_atoms as f64 * o.price_mantissa as f64 * 10f64.powi(o.price_exponent as i32);
+    assert!((quote - 20_000_000.0).abs() < 1_000.0);
+}
+
+/// `n` bands of two levels each, bids below asks, every level with a size
+/// and a spread of its own; with them, what order k should be.
+fn bespoke(n: usize) -> (Vec<ShapedBandSpec>, Vec<(u16, u64)>) {
+    let bids = n / 2;
+    let mut bands = Vec::new();
+    let mut orders = Vec::new();
+    for j in 0..n {
+        let lo = if j < bids {
+            -200 * (bids - j) as i16 - 200
+        } else {
+            200 * (j - bids) as i16 + 200
+        };
+        let spread = |k: usize| 30 + 7 * k as u16;
+        let size = |k: usize| 1_000_000 + 333_333 * k as u64;
+        let (a, b) = (2 * j, 2 * j + 1);
+        bands.push((lo, lo + 200, 2, (spread(a), spread(b)), (size(a), size(b))));
+        orders.extend([(spread(a), size(a)), (spread(b), size(b))]);
+    }
+    (bands, orders)
+}
+
+/// The size of a transaction that creates a position with this ladder and
+/// does nothing else, signed by the owner alone.
+fn creation_size(f: &Fixture, ladder: &[u8]) -> usize {
+    let owner = f.owner.pubkey();
+    let ix = create_position_instruction(
+        &owner,
+        &f.market,
+        &f.base_mint,
+        &f.quote_mint,
+        0,
+        PRICE_E9,
+        ladder,
+    );
+    let tx = Transaction::new_with_payer(&[ix], Some(&owner));
+    1 + 64 * tx.signatures.len() + tx.message_data().len()
+}
+
+#[tokio::test]
+async fn one_creation_holds_sixty_two_orders_each_with_its_own_size_and_spread() {
+    const PACKET_DATA_SIZE: usize = 1232;
+    let mut f = setup().await;
+    // Thirty-one bands are what a transaction holds, one more is too many.
+    let (bands, want) = bespoke(31);
+    let bytes = shaped_ladder(&bands);
+    assert!(creation_size(&f, &bytes) <= PACKET_DATA_SIZE);
+    assert!(creation_size(&f, &shaped_ladder(&bespoke(32).0)) > PACKET_DATA_SIZE);
+
+    // A band of two levels takes its two ends' values exactly.
+    let (l, total) = Ladder::parse(&bytes).unwrap();
+    assert_eq!(total, 62);
+    for (k, &(spread, size)) in want.iter().enumerate() {
+        let o = l
+            .order(k, PRICE_E9, BASE_DECIMALS, QUOTE_DECIMALS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.spread_e1, spread, "order {k}");
+        let quote =
+            o.base_atoms as f64 * o.price_mantissa as f64 * 10f64.powi(o.price_exponent as i32);
+        assert!((quote - size as f64).abs() < 1_000.0, "order {k}: {o:?}");
+    }
+
+    // And all of them go out in one instruction.
+    let o = f.open_ladder(&bytes).await;
+    f.place(&o, &nearest_first_of(&bytes)).await.unwrap();
+    assert_eq!(orders_of(&mut f, &o.trader).await.len(), 62);
+}
+
+#[tokio::test]
+async fn a_shaped_ladder_places_each_level_at_its_own_size_and_spread() {
+    let mut f = setup().await;
+    let bytes = shaped_ladder(SHAPED);
+    let o = f.open_ladder(&bytes).await;
+    let before = f.wallet().await;
+    f.place(&o, &nearest_first_of(&bytes)).await.unwrap();
+
+    let (ladder, _) = Ladder::parse(&bytes).unwrap();
+    let expected: Vec<_> = (0..TOTAL)
+        .map(|k| {
+            ladder
+                .order(k, PRICE_E9, BASE_DECIMALS, QUOTE_DECIMALS)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let mut want: Vec<(bool, u64, u16, OrderType)> = expected
+        .iter()
+        .map(|o| {
+            // The spread crosses from ReverseTight to Reverse inside a band.
+            if o.spread_e1 < 66 {
+                (
+                    o.is_bid,
+                    o.base_atoms,
+                    o.spread_e1 * 1000,
+                    OrderType::ReverseTight,
+                )
+            } else {
+                (o.is_bid, o.base_atoms, o.spread_e1, OrderType::Reverse)
+            }
+        })
+        .collect();
+    let mut got: Vec<(bool, u64, u16, OrderType)> = orders_of(&mut f, &o.trader)
+        .await
+        .iter()
+        .map(|r| {
+            (
+                r.get_is_bid(),
+                r.get_num_base_atoms().as_u64(),
+                r.get_reverse_spread(),
+                r.get_order_type(),
+            )
+        })
+        .collect();
+    got.sort_by_key(|x| (x.0, x.1));
+    want.sort_by_key(|x| (x.0, x.1));
+    assert_eq!(got, want);
+    for order_type in [OrderType::ReverseTight, OrderType::Reverse] {
+        assert!(want.iter().any(|x| x.3 == order_type));
+    }
+
+    // The wallet paid exactly what the orders lock.
+    let (want_base, want_quote) = expected.iter().fold((0, 0), |(b, q), o| {
+        if o.is_bid {
+            (b, q + o.quote_atoms)
+        } else {
+            (b + o.base_atoms, q)
+        }
+    });
+    let after = f.wallet().await;
+    assert_eq!(
+        (before.0 - after.0, before.1 - after.1),
+        (want_base, want_quote)
+    );
 }
 
 #[tokio::test]
@@ -821,8 +1027,10 @@ async fn others_cannot_trade_a_position() {
 
     // Nor can the owner send what it withdraws to someone else's wallet,
     // or name token accounts of the wrong mint or no token account at all.
+    f.place(&o, &all(TOTAL)).await.unwrap();
+    let indices = order_indices(&mut f, &o.trader).await;
     theirs.owner = f.owner.pubkey();
-    let close = close_position_instruction(&theirs, PRICE_E9, &[]);
+    let close = close_position_instruction(&theirs, PRICE_E9, &indices);
     let err = send(&mut f.ctx, &[close], &[]).await.unwrap_err();
     assert!(format!("{err:?}").contains("IllegalOwner"), "{err:?}");
     let swapped = TradingAccounts {
@@ -830,16 +1038,54 @@ async fn others_cannot_trade_a_position() {
         owner_quote: f.owner_base,
         ..o.accounts
     };
-    let close = close_position_instruction(&swapped, PRICE_E9, &[]);
+    let close = close_position_instruction(&swapped, PRICE_E9, &indices);
     let err = send(&mut f.ctx, &[close], &[]).await.unwrap_err();
     assert!(format!("{err:?}").contains("InvalidAccountData"), "{err:?}");
     let not_a_token_account = TradingAccounts {
         owner_base: f.market,
         ..o.accounts
     };
-    let close = close_position_instruction(&not_a_token_account, PRICE_E9, &[]);
+    let close = close_position_instruction(&not_a_token_account, PRICE_E9, &indices);
     let err = send(&mut f.ctx, &[close], &[]).await.unwrap_err();
     assert!(format!("{err:?}").contains("IllegalOwner"), "{err:?}");
+}
+
+#[tokio::test]
+async fn the_owner_needs_no_token_account_on_a_side_nothing_moves_through() {
+    let mut f = setup().await;
+    // Asks only, and an owner without a quote token account.
+    let asks: &[BandSpec] = &[(10, 500, 10, 200, 10_000_000)];
+    let mut o = f.open(asks).await;
+    o.accounts.owner_quote = Pubkey::new_unique();
+    let before = f.wallet().await;
+    f.place(&o, &all(10)).await.unwrap();
+    let close = f.close_ix(&o, PRICE_E9).await;
+    send(&mut f.ctx, &[close], &[]).await.unwrap();
+    assert_eq!(f.wallet().await, before);
+    let (p, _) = load(&mut f.ctx, &o.position).await;
+    assert!(p.is_closed());
+}
+
+#[tokio::test]
+async fn the_owner_needs_a_token_account_on_a_side_that_pays_or_is_paid() {
+    let mut f = setup().await;
+    // A bid takes quote.
+    let mut o = f.open(BANDS).await;
+    o.accounts.owner_quote = Pubkey::new_unique();
+    let err = f.place(&o, &[9]).await.unwrap_err();
+    assert!(
+        format!("{err:?}").contains("UninitializedAccount"),
+        "{err:?}"
+    );
+    // The ask comes back as base.
+    f.place(&o, &[10]).await.unwrap();
+    o.accounts.owner_base = Pubkey::new_unique();
+    let close = f.close_ix(&o, PRICE_E9).await;
+    let err = send(&mut f.ctx, &[close], &[]).await.unwrap_err();
+    assert!(
+        format!("{err:?}").contains("UninitializedAccount"),
+        "{err:?}"
+    );
 }
 
 async fn close_returns_everything(base: Base) {
@@ -1306,6 +1552,33 @@ async fn creation_checks_time_market_and_ladder() {
         (
             "too many",
             create(&f.market, t, PRICE_E9, &ladder(&[(-500, -10, 1025, 50, 1)])),
+        ),
+        (
+            "no spread at the low end",
+            create(
+                &f.market,
+                t,
+                PRICE_E9,
+                &shaped_ladder(&[(10, 500, 10, (0, 50), (1, 1))]),
+            ),
+        ),
+        (
+            "no spread at the high end",
+            create(
+                &f.market,
+                t,
+                PRICE_E9,
+                &shaped_ladder(&[(10, 500, 10, (50, 0), (1, 1))]),
+            ),
+        ),
+        (
+            "order too big at the high end only",
+            create(
+                &f.market,
+                t,
+                e9(1_000_000),
+                &shaped_ladder(&[(-9000, -10, 10, (50, 50), (1, u64::MAX))]),
+            ),
         ),
         (
             "order too big",

@@ -29,6 +29,8 @@ pinocchio = { workspace = true }
 spl-token = { workspace = true, features = ["no-entrypoint"] }
 spl-token-2022 = { workspace = true, features = ["no-entrypoint"] }
 bytemuck = { workspace = true, features = ["derive"] }
+num_enum = { workspace = true }
+shank = "0.4.2"
 static_assertions = { workspace = true }
 solana-security-txt = { workspace = true }
 

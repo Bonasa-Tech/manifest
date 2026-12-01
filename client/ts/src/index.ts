@@ -15,3 +15,4 @@ export * from './wrapperObj';
 
 // Aggregator and originating protocol detection utilities
 export * from './aggregators';
+export * from './liquidityWrapper';

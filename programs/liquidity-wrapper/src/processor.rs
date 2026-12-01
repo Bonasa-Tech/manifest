@@ -613,13 +613,16 @@ impl<'a> Trading<'a> {
                 decimals: quote_decimals,
             },
         };
-        // Withdrawals leave through the owner's token accounts, so they must
-        // be the owner's, of the side's mint.
-        for side in [&trading.base, &trading.quote] {
-            side.token_amount(side.owner_token, trading.open.owner.info)?
-                .ok_or(ProgramError::UninitializedAccount)?;
-        }
         Ok(trading)
+    }
+
+    /// Fails unless the side's owner token account is the owner's, of the
+    /// side's mint. Checked only when tokens move through it, so an owner
+    /// needs no token account on a side that neither pays nor is paid.
+    fn check_owner_token(&self, side: &Side) -> ProgramResult {
+        side.token_amount(side.owner_token, self.open.owner.info)?
+            .ok_or(ProgramError::UninitializedAccount)?;
+        Ok(())
     }
 
     /// Owner's wallet → trader's token account → seat.
@@ -627,6 +630,7 @@ impl<'a> Trading<'a> {
         if amount == 0 {
             return Ok(());
         }
+        self.check_owner_token(side)?;
         let owner = self.open.owner.info;
         invoke(
             &spl_token_2022::instruction::transfer_checked(
@@ -707,6 +711,7 @@ impl<'a> Trading<'a> {
             .checked_add(seat_balance)
             .ok_or(ProgramError::ArithmeticOverflow)?;
         if amount > 0 {
+            self.check_owner_token(side)?;
             invoke_signed(
                 &spl_token_2022::instruction::transfer_checked(
                     side.token_program.pubkey(),

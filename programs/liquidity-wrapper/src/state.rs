@@ -3,8 +3,12 @@ use pinocchio::error::ProgramError;
 use solana_program::pubkey::Pubkey;
 use static_assertions::const_assert_eq;
 
-/// First 8 bytes of every position account.
-pub const POSITION_DISCRIMINANT: u64 = u64::from_le_bytes(*b"mfxposn4");
+/// First 8 bytes of every position account. Chosen by hand, not derived: the
+/// ASCII tag "mfxposn" (Manifest position) followed by the layout version
+/// digit, so an account dump starts with the readable bytes `mfxposn0`. Bump
+/// the digit whenever the [`Position`] layout changes, so accounts of an
+/// older layout fail the discriminant check instead of being misread.
+pub const POSITION_DISCRIMINANT: u64 = u64::from_le_bytes(*b"mfxposn0");
 
 /// How far the creation time named in the PDA seeds may be from the cluster
 /// clock. The client picks the time before signing, so it has to allow for the
@@ -145,17 +149,25 @@ pub fn get_trader_address(position: &Pubkey) -> (Pubkey, u8) {
 // ───────────────────────────── ladder ─────────────────────────────
 //
 // The ladder is a list of bands, each spreading `levels` orders evenly over
-// [lo_bp, hi_bp] around the opening price, every order the same size in quote
-// atoms. Order k is level k counted through the bands in order. The client
-// (manifest-app lib/spreads/ladder.ts) computes the same orders with the same
-// integer arithmetic to preview and to pick which ones to place.
+// [lo_bp, hi_bp] around the opening price. Order k is level k counted through
+// the bands in order. The client (manifest-app lib/spreads/ladder.ts)
+// computes the same orders with the same integer arithmetic to preview and to
+// pick which ones to place.
+//
+// A band's size and reverse spread each run in a straight line from the value
+// at its lowest level to the value at its highest, see `lerp`; a flat band
+// gives both ends the same. That shapes a ladder the way a market maker
+// tunes one: sizes that taper away from the price (a bid band's sizes rise
+// towards hi, an ask band's fall), spreads that widen away from it (the
+// other way round), and several bands for any other curve.
 //
 //   header: version u8 (= 2), band count u8, 2 reserved bytes
-//   band:   lo_bp i16, hi_bp i16, levels u16, spread_e1 u16, size_quote_atoms u64
+//   band:   lo_bp i16, hi_bp i16, levels u16, spread_lo_e1 u16,
+//           spread_hi_e1 u16, size_lo_quote_atoms u64, size_hi_quote_atoms u64
 
 pub const LADDER_VERSION: u8 = 2;
 const LADDER_HEADER_BYTES: usize = 4;
-const BAND_BYTES: usize = 16;
+const BAND_BYTES: usize = 26;
 
 /// Scale of `rel_e8`, an order's distance from the opening price.
 const REL_ONE: i128 = 100_000_000;
@@ -170,9 +182,28 @@ pub struct Band {
     pub lo_bp: i16,
     pub hi_bp: i16,
     pub levels: u16,
-    /// Reverse spread in tenths of a basis point.
-    pub spread_e1: u16,
-    pub size_quote_atoms: u64,
+    /// Reverse spread of the lowest and of the highest level, in tenths of
+    /// a basis point.
+    pub spread_lo_e1: u16,
+    pub spread_hi_e1: u16,
+    /// Size of the lowest and of the highest level, in quote atoms.
+    pub size_lo_quote_atoms: u64,
+    pub size_hi_quote_atoms: u64,
+}
+
+/// Level `i`'s share of a value that runs in a straight line from `lo` at a
+/// band's lowest level to `hi` at its highest, rounded towards `lo`. A band
+/// of one level takes `lo`.
+fn lerp(lo: u64, hi: u64, i: usize, levels: u16) -> u64 {
+    if levels <= 1 {
+        return lo;
+    }
+    let step = |d: u64| (d as u128 * i as u128 / (levels as u128 - 1)) as u64;
+    if hi >= lo {
+        lo + step(hi - lo)
+    } else {
+        lo - step(lo - hi)
+    }
 }
 
 pub struct Ladder<'a> {
@@ -195,7 +226,13 @@ impl<'a> Ladder<'a> {
         for i in 0..n {
             let b = ladder.band(i);
             // Every price stays above zero: lo > -100%.
-            if b.levels == 0 || b.hi_bp <= b.lo_bp || b.lo_bp <= -10_000 || b.spread_e1 == 0 {
+            // Spreads above zero at both ends are above zero in between.
+            if b.levels == 0
+                || b.hi_bp <= b.lo_bp
+                || b.lo_bp <= -10_000
+                || b.spread_lo_e1 == 0
+                || b.spread_hi_e1 == 0
+            {
                 return Err(ProgramError::InvalidInstructionData);
             }
             total += b.levels as usize;
@@ -221,15 +258,19 @@ impl<'a> Ladder<'a> {
             lo_bp: i16::from_le_bytes([b[0], b[1]]),
             hi_bp: i16::from_le_bytes([b[2], b[3]]),
             levels: u16::from_le_bytes([b[4], b[5]]),
-            spread_e1: u16::from_le_bytes([b[6], b[7]]),
-            size_quote_atoms: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            spread_lo_e1: u16::from_le_bytes([b[6], b[7]]),
+            spread_hi_e1: u16::from_le_bytes([b[8], b[9]]),
+            size_lo_quote_atoms: u64::from_le_bytes(b[10..18].try_into().unwrap()),
+            size_hi_quote_atoms: u64::from_le_bytes(b[18..26].try_into().unwrap()),
         }
     }
 
     /// Fails when any order around `price` is one Manifest cannot take.
     /// Within a band prices rise with the level, and the price exponent with
-    /// them, while the base amount falls; so each band's lowest and highest
-    /// level are its extremes.
+    /// them. The size runs in a straight line between the two ends, so it is
+    /// largest at one of them, and so is the base amount, a straight line
+    /// over a straight line; so each band's lowest and highest level are its
+    /// extremes.
     pub fn check_orders(
         &self,
         price: Price,
@@ -408,8 +449,13 @@ fn level_order(
     if p == 0 {
         return Err(ProgramError::InvalidArgument);
     }
-    // Base atoms worth the band's size at the level's price.
-    let size = b.size_quote_atoms as i128;
+    // Base atoms worth the level's size at the level's price.
+    let size = lerp(
+        b.size_lo_quote_atoms,
+        b.size_hi_quote_atoms,
+        i as usize,
+        b.levels,
+    ) as i128;
     let base_atoms = if x <= 0 {
         size.checked_mul(pow10((-x) as u32)?).ok_or_else(overflow)? / p
     } else {
@@ -442,7 +488,12 @@ fn level_order(
         price_mantissa: mantissa as u32,
         price_exponent: exponent as i8,
         quote_atoms,
-        spread_e1: b.spread_e1,
+        spread_e1: lerp(
+            b.spread_lo_e1 as u64,
+            b.spread_hi_e1 as u64,
+            i as usize,
+            b.levels,
+        ) as u16,
         distance_e8: rel_e8.unsigned_abs() as u64,
     }))
 }

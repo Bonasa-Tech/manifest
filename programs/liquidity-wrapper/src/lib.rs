@@ -60,7 +60,7 @@ pub fn process_instruction(
         .split_first()
         .ok_or(ProgramError::InvalidInstructionData)?;
 
-    match PositionInstruction::try_from(*tag)? {
+    match PositionInstruction::try_from(*tag).or(Err(ProgramError::InvalidInstructionData))? {
         PositionInstruction::CreatePosition => {
             processor::process_create_position(program_id, accounts, data)
         }
