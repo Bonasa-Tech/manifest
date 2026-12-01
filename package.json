@@ -1,6 +1,6 @@
 {
   "name": "@bonasa-tech/manifest-sdk",
-  "version": "0.2.49",
+  "version": "0.2.53",
   "files": [
     "dist/",
     "README.md",
@@ -17,7 +17,7 @@
     "dex",
     "clob"
   ],
-  "author": "CKS Systems",
+  "author": "Bonasa Tech",
   "repository": "https://github.com/Bonasa-Tech/manifest",
   "main": "./dist/cjs/index.js",
   "module": "./dist/esm/index.js",

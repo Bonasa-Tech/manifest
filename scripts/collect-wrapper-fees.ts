@@ -21,6 +21,7 @@ import {
 import { Connection, PublicKey } from '@solana/web3.js';
 import bs58 from 'bs58';
 import * as fs from 'fs';
+import WebSocket from 'ws';
 import { PROGRAM_ID as WRAPPER_PROGRAM_ID } from '../client/ts/src/wrapper';
 import {
   DEFAULT_MAX_UNBACKED_SIMS,
@@ -29,6 +30,216 @@ import {
 } from './collector-core';
 
 const { RPC_URL, KEYPAIR_PATH } = process.env;
+
+export type FillSnapshot = ReadonlyMap<string, number>;
+
+/**
+ * Fills waiting for a confirmed market sweep. The generation is deliberately
+ * local rather than a Solana slot: it only prevents a fill that arrives during
+ * a sweep from being cleared with the older fill that caused that sweep.
+ */
+export class PendingFillMarkets {
+  private readonly generations = new Map<string, number>();
+  private nextGeneration = 1;
+  private fillsObserved = 0;
+  private marketsAdded = 0;
+
+  record(market: string): void {
+    this.fillsObserved += 1;
+    if (!this.generations.has(market)) this.marketsAdded += 1;
+    this.generations.set(market, this.nextGeneration);
+    this.nextGeneration += 1;
+  }
+
+  /**
+   * Fills recorded and distinct markets added since the previous drain. Lets a
+   * pass tell a quiet feed from a dead one: a half-open socket raises no error,
+   * so a frozen pending count is ambiguous without this.
+   */
+  drainObservationStats(): { fills: number; marketsAdded: number } {
+    const stats = { fills: this.fillsObserved, marketsAdded: this.marketsAdded };
+    this.fillsObserved = 0;
+    this.marketsAdded = 0;
+    return stats;
+  }
+
+  snapshot(): FillSnapshot {
+    return new Map(this.generations);
+  }
+
+  acknowledge(markets: readonly string[], snapshot: FillSnapshot): number {
+    let cleared = 0;
+    for (const market of markets) {
+      const observedGeneration = snapshot.get(market);
+      if (
+        observedGeneration !== undefined &&
+        this.generations.get(market) === observedGeneration
+      ) {
+        this.generations.delete(market);
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
+  get size(): number {
+    return this.generations.size;
+  }
+}
+
+type FillWatcher = {
+  waitUntilConnected: () => Promise<void>;
+  snapshot: () => FillSnapshot;
+  acknowledge: (
+    markets: readonly string[],
+    snapshot: FillSnapshot,
+  ) => number;
+  pendingCount: () => number;
+  /** Fills and new markets observed since the previous call. */
+  observationStats: () => { fills: number; marketsAdded: number };
+  close: () => void;
+};
+
+/** One in-process, reconnecting subscription to the live Manifest fill feed. */
+export function createFillWatcher(
+  feedUrl =
+    process.env.FILL_FEED_URL ?? 'wss://mfx-feed-mainnet-bonasa.fly.dev',
+  keepaliveMs = 30_000,
+): FillWatcher {
+  const pending = new PendingFillMarkets();
+  let activeSocket: WebSocket | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let connected = false;
+  let stopped = false;
+  let backoffMs = 1_000;
+  let waiters: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }[] = [];
+
+  const releaseWaiters = () => {
+    const ready = waiters;
+    waiters = [];
+    for (const waiter of ready) waiter.resolve();
+  };
+
+  const connect = () => {
+    if (stopped || activeSocket !== undefined || reconnectTimer !== undefined)
+      return;
+    const ws = new WebSocket(feedUrl);
+    activeSocket = ws;
+    let opened = false;
+    let closeReason = 'closed';
+    // A half-open socket (NAT timeout, suspended machine) raises neither error
+    // nor close; without a keepalive it silently starves the queue while the
+    // pending count freezes. Ping on an interval and terminate when a pong
+    // fails to arrive before the next ping, which routes through the one
+    // reconnect path above.
+    let pongReceived = true;
+    let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+
+    ws.on('open', () => {
+      if (activeSocket !== ws || stopped) return;
+      opened = true;
+      connected = true;
+      backoffMs = 1_000;
+      console.log(`Fill feed connected: ${feedUrl}`);
+      keepaliveTimer = setInterval(() => {
+        if (!pongReceived) {
+          closeReason = 'keepalive timed out (no pong)';
+          ws.terminate();
+          return;
+        }
+        pongReceived = false;
+        ws.ping();
+      }, keepaliveMs);
+      releaseWaiters();
+    });
+
+    ws.on('pong', () => {
+      pongReceived = true;
+    });
+
+    ws.on('message', (data) => {
+      let fill: unknown;
+      try {
+        fill = JSON.parse(String(data));
+      } catch {
+        return;
+      }
+      const market =
+        fill !== null && typeof fill === 'object' && 'market' in fill
+          ? (fill as { market?: unknown }).market
+          : undefined;
+      if (typeof market === 'string') pending.record(market);
+    });
+
+    ws.on('error', (error) => {
+      closeReason = `error: ${error.message}`;
+      // `close` is the sole reconnect path, so one failed socket can create
+      // only one replacement even when ws emits both error and close.
+      ws.terminate();
+    });
+
+    ws.on('close', () => {
+      if (keepaliveTimer !== undefined) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = undefined;
+      }
+      if (activeSocket !== ws) return;
+      activeSocket = undefined;
+      connected = false;
+      if (stopped) return;
+      if (!opened) backoffMs = Math.min(backoffMs * 2, 30_000);
+      console.warn(
+        `Fill feed ${closeReason}; reconnecting in ${backoffMs}ms`,
+      );
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        connect();
+      }, backoffMs);
+    });
+  };
+
+  connect();
+  return {
+    waitUntilConnected() {
+      if (connected) return Promise.resolve();
+      if (stopped) return Promise.reject(new Error('fill feed stopped'));
+      return new Promise<void>((resolve, reject) => {
+        waiters.push({ resolve, reject });
+      });
+    },
+    snapshot() {
+      if (!connected) throw new Error('fill feed disconnected before pass');
+      return pending.snapshot();
+    },
+    acknowledge(markets, snapshot) {
+      return pending.acknowledge(markets, snapshot);
+    },
+    pendingCount() {
+      return pending.size;
+    },
+    observationStats() {
+      return pending.drainObservationStats();
+    },
+    close() {
+      if (stopped) return;
+      stopped = true;
+      connected = false;
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      const error = new Error('fill feed stopped');
+      for (const waiter of waiters) waiter.reject(error);
+      waiters = [];
+      const ws = activeSocket;
+      activeSocket = undefined;
+      if (ws !== undefined) ws.close();
+    },
+  };
+}
 
 // One tracker for the whole process, so --loop passes can tell an order that
 // has rested unchanged since the last pass from a fast-churning one. Only
@@ -40,21 +251,30 @@ const unbackedTracker = createUnbackedTracker();
 const UNBACKED_STATE_PATH = process.env.UNBACKED_STATE_PATH;
 
 // Best effort: a missing or unreadable state file just means a fresh baseline.
+// The file is `{streaks, cursor}`; a file written before the cursor existed is
+// a bare streak map, and is read as one so a restart keeps its baseline instead
+// of silently waiting another pass for every order.
 function loadUnbackedState(): void {
   if (UNBACKED_STATE_PATH === undefined) return;
   try {
     const raw = fs.readFileSync(UNBACKED_STATE_PATH, 'utf8');
     const parsed: unknown = JSON.parse(raw);
-    if (parsed !== null && typeof parsed === 'object') {
-      unbackedTracker.streaks = new Map(
-        Object.entries(parsed as Record<string, number>).filter(
-          ([, n]) => typeof n === 'number' && Number.isFinite(n),
-        ),
-      );
-      console.log(
-        `Loaded ${unbackedTracker.streaks.size} unbacked-order streaks from ${UNBACKED_STATE_PATH}`,
-      );
-    }
+    if (parsed === null || typeof parsed !== 'object') return;
+    const record = parsed as Record<string, unknown>;
+    const streaks: unknown =
+      typeof record.streaks === 'object' && record.streaks !== null
+        ? record.streaks
+        : record;
+    unbackedTracker.streaks = new Map(
+      Object.entries(streaks as Record<string, number>).filter(
+        ([, n]) => typeof n === 'number' && Number.isFinite(n),
+      ),
+    );
+    if (typeof record.cursor === 'string')
+      unbackedTracker.cursor = record.cursor;
+    console.log(
+      `Loaded ${unbackedTracker.streaks.size} unbacked-order streaks from ${UNBACKED_STATE_PATH}`,
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       console.warn(
@@ -69,7 +289,10 @@ function saveUnbackedState(): void {
   try {
     fs.writeFileSync(
       UNBACKED_STATE_PATH,
-      JSON.stringify(Object.fromEntries(unbackedTracker.streaks)),
+      JSON.stringify({
+        streaks: Object.fromEntries(unbackedTracker.streaks),
+        cursor: unbackedTracker.cursor,
+      }),
     );
   } catch (error) {
     console.warn(
@@ -129,6 +352,27 @@ const DEFAULT_DELAY_MS = 1_000;
 // expiry retry to catch the last-valid-block race. No priority fee: landing is
 // best effort, retried.
 const MAX_SEND_ATTEMPTS = 3;
+// How many wrappers may fail alone, back to back, before the run treats the
+// cause as systemic rather than per-wrapper and stops. One bad wrapper must not
+// end a sweep; a program upgrade or a wrong collector key should not be
+// simulated against all 400 of them one at a time.
+const MAX_CONSECUTIVE_WRAPPER_FAILURES = 5;
+
+/**
+ * Halve a batch that failed simulation, preserving order.
+ *
+ * A batch can fail for a reason that belongs to one wrapper (its state raced,
+ * or defrag rejects it) or to the batch as a whole (the compute estimate was
+ * too low for what it actually costs). Halving resolves both without knowing
+ * which: repeated halving isolates a bad wrapper down to a batch of one, and
+ * shrinks an over-budget batch until it fits.
+ */
+export function splitBatch(
+  batch: CollectableWrapper[],
+): [CollectableWrapper[], CollectableWrapper[]] {
+  const half = Math.ceil(batch.length / 2);
+  return [batch.slice(0, half), batch.slice(half)];
+}
 
 type CollectableWrapper = {
   pubkey: PublicKey;
@@ -155,6 +399,26 @@ type SimulationResult = {
     loadedAccountsDataSize?: number;
   };
 };
+
+/** undici collapses every transport failure into a bare `fetch failed`; the
+ * real reason (EAI_AGAIN, ECONNRESET, UND_ERR_BODY_TIMEOUT) lives only on the
+ * wrapped `cause`, so a pass that dies on the network is undiagnosable from
+ * the message alone. Walk the chain and name the codes. */
+export function describeError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const parts: string[] = [error.message];
+  for (
+    let cause: unknown = error.cause;
+    cause instanceof Error;
+    cause = cause.cause
+  ) {
+    const code: string | undefined = (cause as NodeJS.ErrnoException).code;
+    parts.push(
+      code === undefined ? cause.message : `${cause.message} (${code})`,
+    );
+  }
+  return parts.join(' <- ');
+}
 
 async function rpc<T>(method: string, params: unknown[]): Promise<T> {
   const response = await fetch(RPC_URL!, {
@@ -400,7 +664,23 @@ function serializedSize(
   }
 }
 
-/** Greedily packs the maximum number of Collect instructions into v1 transactions. */
+/**
+ * Packs Collect instructions into the fewest v1 transactions.
+ *
+ * Each wrapper goes into the earliest transaction that still has room for it,
+ * not merely the one being filled. With --defrag the per-wrapper compute cost
+ * spans three orders of magnitude (an already-packed wrapper measured 1,155 CU,
+ * the 618KB outlier 566,509), and the caller orders wrappers by lamports
+ * recovered, which is uncorrelated with that cost. A single forward pass
+ * therefore closed a transaction every time a large wrapper came up and
+ * stranded whatever small ones happened to sit in front of it: a 2026-11-10
+ * mainnet pass sent 20 wrappers as 12 + 5 + 1 + 2, and three of those four
+ * transactions used under 6% of the compute budget they were given.
+ *
+ * Trying earliest-first keeps the highest-value wrappers in the earliest
+ * transactions, which is what the amount ordering is for - a run that stops on
+ * an error has still collected the most it could.
+ */
 export function packCollectTransactions(
   wrappers: CollectableWrapper[],
   collector: PublicKey,
@@ -419,38 +699,45 @@ export function packCollectTransactions(
     maxWrappersPerTransaction ?? V1_MAX_WRAPPERS,
     V1_MAX_WRAPPERS,
   );
-  const batches: CollectableWrapper[][] = [];
-  let current: CollectableWrapper[] = [];
-  let currentCu = 0;
+  // Compute budget is carried per batch so the cheap checks can reject a batch
+  // before paying to compile a candidate message for it.
+  const batches: { items: CollectableWrapper[]; cu: number }[] = [];
 
   for (const wrapper of wrappers) {
     const wrapperCu: number = withDefrag
       ? (wrapper.defragCu ?? estimateDefragCu(wrapper.space))
       : 0;
-    const candidate = [...current, wrapper];
-    if (
-      candidate.length <= configuredCap &&
-      (!withDefrag || currentCu + wrapperCu <= CU_BUDGET_PER_TRANSACTION) &&
-      (serializedSize(candidate, collector, withDefrag) ?? Infinity) <=
-        V1_MAX_TRANSACTION_SIZE
-    ) {
-      current = candidate;
-      currentCu += wrapperCu;
+    const batch = batches.find(
+      (candidate) =>
+        candidate.items.length < configuredCap &&
+        (!withDefrag ||
+          candidate.cu + wrapperCu <= CU_BUDGET_PER_TRANSACTION) &&
+        (serializedSize(
+          [...candidate.items, wrapper],
+          collector,
+          withDefrag,
+        ) ?? Infinity) <= V1_MAX_TRANSACTION_SIZE,
+    );
+    if (batch !== undefined) {
+      batch.items.push(wrapper);
+      batch.cu += wrapperCu;
       continue;
     }
 
-    if (current.length === 0) {
+    // Nothing open can take it, so it opens a transaction of its own. One that
+    // does not fit even alone is a real error rather than a full batch.
+    if (
+      (serializedSize([wrapper], collector, withDefrag) ?? Infinity) >
+      V1_MAX_TRANSACTION_SIZE
+    ) {
       throw new Error(
         `A single Collect instruction exceeds ${V1_MAX_TRANSACTION_SIZE} bytes`,
       );
     }
-    batches.push(current);
-    current = [wrapper];
-    currentCu = wrapperCu;
+    batches.push({ items: [wrapper], cu: wrapperCu });
   }
 
-  if (current.length > 0) batches.push(current);
-  return batches;
+  return batches.map(({ items }) => items);
 }
 
 function optionValue(name: string): string | undefined {
@@ -616,7 +903,7 @@ async function simulateTransaction(
   return simulation.value;
 }
 
-async function run(): Promise<void> {
+async function run(fillWatcher?: FillWatcher): Promise<void> {
   if (process.argv.includes('--help')) {
     console.log(`Usage:
   yarn collect:wrapper-fees --wrapper=ADDRESS
@@ -676,10 +963,18 @@ Options:
                              which traders have unbacked orders.
                              CLEAN_SKIP_TRADERS whitelists makers to leave alone.
   --max-unbacked-sims=N      Cap unbacked confirmation simulations per pass
-                             (default ${DEFAULT_MAX_UNBACKED_SIMS}); longest-resting
-                             orders first, the rest wait for a later pass.
+                             (default ${DEFAULT_MAX_UNBACKED_SIMS}); if more are
+                             eligible, the next pass resumes where this one
+                             stopped.
   --tail-tighten             Also take markets whose free tail can truncate.
   --min-shrink=N             With --tail-tighten, require N blocks of shrink.
+  --sweep-only               Relocate nothing: collect fees and truncate the
+                             existing free tail only. The market sweep
+                             relocates by default, gathering interior holes so
+                             they truncate with the tail; sweep-only is the
+                             mode that cannot move an order index a client may
+                             hold as a hint. Seats are never reclaimed in
+                             either mode.
   --max-markets=N            Cap markets per run, highest recovery first.
   --loop=SECONDS             Run continuously until Ctrl-C, starting a pass every
                              SECONDS measured from the previous pass's START (so
@@ -687,11 +982,21 @@ Options:
                              pass that overruns the interval is followed
                              immediately by the next - never concurrently - and
                              a pass that errors is logged and the loop continues.
+  --filled-since-defrag      With --markets and --loop, keep one fill-feed socket
+                             in this process and sweep markets filled since their
+                             last confirmed sweep, plus any market whose accrued
+                             fees clear the recovery floor (fees are paid on
+                             order placement, which emits no fill). No state
+                             directory or separate watcher process is used.
 
 Execution safety:
-  Every transaction is simulated before submission. Ctrl-C stops before the
-  next transaction; a second Ctrl-C exits immediately. Any error stops the run
-  (in --loop mode, only the current pass; the loop continues to the next).
+  Every transaction is simulated before submission. A batch that fails
+  simulation is halved and retried, down to single wrappers, so one bad wrapper
+  is reported and left for a later pass instead of ending the sweep; ${MAX_CONSECUTIVE_WRAPPER_FAILURES}
+  wrappers failing alone in a row is treated as systemic and does stop. A send
+  or confirmation failure still stops the run. Ctrl-C stops before the next
+  transaction; a second Ctrl-C exits immediately (in --loop mode a stopped pass
+  ends only that pass; the loop continues to the next).
 
 Environment:
   RPC_URL                    Required Solana RPC URL.
@@ -701,7 +1006,9 @@ Environment:
   CLEAN_SKIP_TRADERS         Maker pubkeys (comma/space separated) never cleaned.
   MAX_UNBACKED_SIMS          Alternative unbacked-sim cap (default ${DEFAULT_MAX_UNBACKED_SIMS}).
   UNBACKED_STATE_PATH        If set, persist the unbacked-order baseline here so
-                             a restart keeps "unchanged since last run" state.`);
+                             a restart keeps "unchanged since last run" state.
+  FILL_FEED_URL              Fill feed override for --filled-since-defrag
+                             (default wss://mfx-feed-mainnet-bonasa.fly.dev).`);
     return;
   }
 
@@ -712,6 +1019,7 @@ Environment:
   const withDefrag = process.argv.includes('--defrag');
   // Core-program phases. Opt-in, so every existing invocation is unchanged.
   const sweepMarkets = process.argv.includes('--markets');
+  const filledSinceDefrag = process.argv.includes('--filled-since-defrag');
   const globalClean = process.argv.includes('--global-clean');
   const cleanUnbacked = process.argv.includes('--clean-unbacked');
   const maxUnbackedSims =
@@ -730,6 +1038,9 @@ Environment:
   const minShrinkBlocks = tailTighten
     ? (parsePositiveInteger('min-shrink', 'MIN_SHRINK_BLOCKS') ?? 1)
     : 0;
+  // Relocation is the default since the 2026-10-26 client retest; --sweep-only
+  // restores the zero-relocation sweep that cannot move an order index.
+  const sweepOnly = process.argv.includes('--sweep-only');
   const maxMarkets = parsePositiveInteger('max-markets', 'MAX_MARKETS');
   const wrapperOption = optionValue('wrapper');
   const coreOnly =
@@ -737,6 +1048,21 @@ Environment:
   if (tailTighten && !sweepMarkets) {
     throw new Error(
       '--tail-tighten applies to the market sweep; pass --markets as well',
+    );
+  }
+  if (sweepOnly && !sweepMarkets) {
+    throw new Error(
+      '--sweep-only applies to the market sweep; pass --markets as well',
+    );
+  }
+  if (filledSinceDefrag && !sweepMarkets) {
+    throw new Error(
+      '--filled-since-defrag filters the market sweep; pass --markets as well',
+    );
+  }
+  if (filledSinceDefrag && fillWatcher === undefined) {
+    throw new Error(
+      '--filled-since-defrag requires --loop=SECONDS so fills can be observed between passes',
     );
   }
   // GlobalClean pays one gas deposit per order and a transaction costs one
@@ -789,7 +1115,21 @@ Environment:
   process.on('SIGINT', onInterrupt);
 
   if (sweepMarkets || globalClean) {
-    console.log(`Mode: ${execute ? 'EXECUTE' : 'DRY RUN'} (core phases)`);
+    const fillSnapshot = filledSinceDefrag
+      ? fillWatcher!.snapshot()
+      : undefined;
+    let acknowledgedFills = 0;
+    let clearedUnsweepable = 0;
+    console.log(
+      `Mode: ${execute ? 'EXECUTE' : 'DRY RUN'} (core phases, ${sweepOnly ? 'sweep-only' : 'relocation on'})`,
+    );
+    if (fillSnapshot !== undefined) {
+      const observed = fillWatcher!.observationStats();
+      console.log(
+        `Filled-since-defrag: ${fillSnapshot.size} markets pending from the live feed ` +
+          `(${observed.fills} fills, ${observed.marketsAdded} new markets since last pass)`,
+      );
+    }
     const coreResult = await runCoreCollections(
       {
         rpc,
@@ -902,6 +1242,29 @@ Environment:
       {
         execute,
         sweepMarkets,
+        relocate: !sweepOnly,
+        sweepMarketPubkeys:
+          fillSnapshot === undefined
+            ? undefined
+            : new Set(fillSnapshot.keys()),
+        onMarketsSwept:
+          fillSnapshot === undefined
+            ? undefined
+            : (markets) => {
+                acknowledgedFills += fillWatcher!.acknowledge(
+                  markets,
+                  fillSnapshot,
+                );
+              },
+        onMarketsUnsweepable:
+          fillSnapshot === undefined
+            ? undefined
+            : (markets) => {
+                clearedUnsweepable += fillWatcher!.acknowledge(
+                  markets,
+                  fillSnapshot,
+                );
+              },
         globalClean,
         cleanUnbacked,
         maxUnbackedSims,
@@ -923,7 +1286,19 @@ Environment:
           : '') +
         `)`,
     );
-    if (coreOnly) return;
+    if (fillSnapshot !== undefined) {
+      console.log(
+        `Fill queue: ${acknowledgedFills} confirmed markets cleared` +
+          (clearedUnsweepable > 0
+            ? ` + ${clearedUnsweepable} unsweepable dropped`
+            : '') +
+          `; ${fillWatcher!.pendingCount()} pending`,
+      );
+    }
+    if (coreOnly) {
+      process.off('SIGINT', onInterrupt);
+      return;
+    }
   }
 
   console.log(`Mode: ${execute ? 'EXECUTE' : 'DRY RUN'}`);
@@ -1121,10 +1496,20 @@ Environment:
   let collectedLamports = 0n;
   let successfulTransactions = 0;
   let failed = false;
+  // A failed simulation splits its batch and retries the halves rather than
+  // ending the run. Packing puts wrappers in the earliest transaction with
+  // room, so a cheap one that always fails would otherwise sit in the first
+  // transaction of every pass and block every wrapper behind it forever -
+  // including the high-value ones the amount ordering exists to collect first.
+  const queue: CollectableWrapper[][] = [...batches];
+  const skipped: CollectableWrapper[] = [];
+  let consecutiveFailures = 0;
   try {
-    for (const [index, batch] of batches.entries()) {
+    for (let index = 0; index < queue.length; index += 1) {
+      const batch = queue[index];
       if (stopRequested) break;
 
+      let simulationFailed = false;
       let landed = false;
       let landedSignature: string | undefined;
       for (let attempt = 1; attempt <= MAX_SEND_ATTEMPTS; attempt++) {
@@ -1141,11 +1526,11 @@ Environment:
         const wireSize = Buffer.from(encodedTransaction, 'base64').length;
 
         console.log(
-          `\nTx ${index + 1}/${batches.length}${attempt > 1 ? ` (attempt ${attempt}/${MAX_SEND_ATTEMPTS})` : ''}: simulating ${batch.length} wrappers (${wireSize} bytes)...`,
+          `\nTx ${index + 1}/${queue.length}${attempt > 1 ? ` (attempt ${attempt}/${MAX_SEND_ATTEMPTS})` : ''}: simulating ${batch.length} wrappers (${wireSize} bytes)...`,
         );
         const simulation = await simulateTransaction(encodedTransaction, true);
         if (simulation.err !== null) {
-          failed = true;
+          simulationFailed = true;
           console.error(`Simulation failed: ${JSON.stringify(simulation.err)}`);
           for (const log of simulation.logs ?? []) console.error(`  ${log}`);
           break;
@@ -1188,7 +1573,7 @@ Environment:
             attempt < MAX_SEND_ATTEMPTS
           ) {
             console.warn(
-              `Tx ${index + 1}/${batches.length} preflight hit BlockhashNotFound (lagging RPC node); retrying on a fresh blockhash...`,
+              `Tx ${index + 1}/${queue.length} preflight hit BlockhashNotFound (lagging RPC node); retrying on a fresh blockhash...`,
             );
             continue;
           }
@@ -1210,7 +1595,7 @@ Environment:
             const status = statuses.value[0];
             if (status !== null && status.err === null) {
               console.log(
-                `Tx ${index + 1}/${batches.length} landed despite the expiry report (${signature}).`,
+                `Tx ${index + 1}/${queue.length} landed despite the expiry report (${signature}).`,
               );
               landed = true;
               landedSignature = signature;
@@ -1219,36 +1604,68 @@ Environment:
             if (status !== null) {
               failed = true;
               console.error(
-                `Tx ${index + 1}/${batches.length} landed WITH an error: ${JSON.stringify(status.err)} (${signature})`,
+                `Tx ${index + 1}/${queue.length} landed WITH an error: ${JSON.stringify(status.err)} (${signature})`,
               );
               break;
             }
             if (attempt < MAX_SEND_ATTEMPTS) {
               console.warn(
-                `Tx ${index + 1}/${batches.length} expired without landing; retrying with a fresh blockhash...`,
+                `Tx ${index + 1}/${queue.length} expired without landing; retrying with a fresh blockhash...`,
               );
               continue;
             }
           }
           failed = true;
-          console.error(`Tx ${index + 1}/${batches.length} failed:`, error);
+          console.error(`Tx ${index + 1}/${queue.length} failed:`, error);
           break;
         }
       }
+      // Composition problem: split and retry the halves at this same position,
+      // so the second half is still attempted even if the first keeps failing.
+      // A lone wrapper that cannot simulate is reported and left for a later
+      // pass; the rest of the sweep continues.
+      if (simulationFailed && !stopRequested) {
+        if (batch.length > 1) {
+          const [first, second] = splitBatch(batch);
+          console.warn(
+            `  splitting into ${first.length} + ${second.length} wrappers and retrying`,
+          );
+          queue.splice(index, 1, first, second);
+          index -= 1;
+          continue;
+        }
+        skipped.push(batch[0]);
+        consecutiveFailures += 1;
+        console.warn(
+          `  skipping ${batch[0].pubkey.toBase58()} for this pass (${consecutiveFailures} in a row)`,
+        );
+        if (consecutiveFailures >= MAX_CONSECUTIVE_WRAPPER_FAILURES) {
+          failed = true;
+          console.error(
+            `  ${consecutiveFailures} wrappers failed alone in a row; the cause looks systemic, stopping`,
+          );
+          break;
+        }
+        continue;
+      }
+      // A send or confirmation failure is about the network rather than this
+      // batch's contents, and the retries above have already been spent, so it
+      // still stops the run.
       if (!landed || failed || stopRequested) {
         if (!landed && !failed && !stopRequested) failed = true;
         break;
       }
+      consecutiveFailures = 0;
 
       const batchLamports = batch.reduce((sum, { amount }) => sum + amount, 0n);
       collected += batch.length;
       collectedLamports += batchLamports;
       successfulTransactions += 1;
       console.log(
-        `Confirmed tx ${index + 1}/${batches.length}: ${batch.length} wrappers, ${formatSOL(batchLamports)} SOL, ${landedSignature}`,
+        `Confirmed tx ${index + 1}/${queue.length}: ${batch.length} wrappers, ${formatSOL(batchLamports)} SOL, ${landedSignature}`,
       );
 
-      if (index + 1 < batches.length && !stopRequested) {
+      if (index + 1 < queue.length && !stopRequested) {
         console.log(
           `Waiting ${delayMs}ms before the next transaction (Ctrl-C to stop)...`,
         );
@@ -1260,21 +1677,46 @@ Environment:
   }
 
   console.log(
-    `\nCollected ${formatSOL(collectedLamports)} SOL from ${collected}/${collectableWrappers.length} wrappers in ${successfulTransactions}/${batches.length} transactions.`,
+    `\nCollected ${formatSOL(collectedLamports)} SOL from ${collected}/${collectableWrappers.length} wrappers in ${successfulTransactions}/${queue.length} transactions.`,
   );
+  if (skipped.length > 0) {
+    console.warn(
+      `${skipped.length} wrapper(s) could not be simulated and were left for a later pass: ` +
+        skipped.map(({ pubkey }) => pubkey.toBase58()).join(', '),
+    );
+  }
   if (stopRequested) console.log('Stopped by operator request.');
-  if (failed) process.exitCode = 1;
+  // A skipped wrapper no longer ends the sweep, but it still has to be visible
+  // to whatever ran the sweep: before splitting existed, any such failure left
+  // a non-zero exit, and a cron that only reads the status would otherwise stop
+  // noticing a wrapper that fails on every single pass.
+  if (failed || skipped.length > 0) process.exitCode = 1;
 }
 
 // Optionally run forever on an interval instead of once, so the collector can
-// be left running without an external cron. Each pass is an independent full
-// collection (the script keeps no state between passes), so a pass that throws
-// is logged and the loop simply continues to the next one rather than dying.
+// be left running without an external cron. A normal pass is a full collection;
+// fill-filtered mode carries only its in-memory pending market set between
+// passes. A pass that throws is logged and the loop continues rather than dying.
 // run() installs and removes its own SIGINT handler per pass; the loop adds its
 // own flag so Ctrl-C stops it between passes and during the interval sleep too.
 async function main(): Promise<void> {
   loadUnbackedState();
+  if (process.argv.includes('--help')) {
+    await run();
+    return;
+  }
   const loopArg = process.argv.find((a) => a.startsWith('--loop='))?.slice(7);
+  const filledSinceDefrag = process.argv.includes('--filled-since-defrag');
+  if (filledSinceDefrag && loopArg === undefined) {
+    throw new Error(
+      '--filled-since-defrag requires --loop=SECONDS so fills can be observed between passes',
+    );
+  }
+  if (filledSinceDefrag && !process.argv.includes('--markets')) {
+    throw new Error(
+      '--filled-since-defrag filters the market sweep; pass --markets as well',
+    );
+  }
   if (loopArg === undefined) {
     await run();
     saveUnbackedState();
@@ -1286,13 +1728,16 @@ async function main(): Promise<void> {
       `invalid --loop: ${loopArg} (interval in seconds, must be > 0)`,
     );
   }
+  const fillWatcher = filledSinceDefrag ? createFillWatcher() : undefined;
   let stopLoop = false;
-  process.on('SIGINT', () => {
+  const onLoopInterrupt = () => {
     stopLoop = true;
+    fillWatcher?.close();
     console.error(
       '\nStop requested; finishing the current pass, then exiting the loop.',
     );
-  });
+  };
+  process.on('SIGINT', onLoopInterrupt);
   // Fixed-rate schedule: a pass starts every `loopSeconds` measured from the
   // PREVIOUS pass's start, not from its end, so run time does not stack on top
   // of the interval. If a pass runs longer than the interval, the next starts
@@ -1300,37 +1745,48 @@ async function main(): Promise<void> {
   // sequential, so there is no overlap), and the schedule simply stops drifting
   // further behind rather than trying to catch up with back-to-back passes.
   const intervalMs = loopSeconds * 1000;
-  for (let pass = 1; !stopLoop; pass += 1) {
-    const startedAt = Date.now();
-    console.log(
-      `\n===== collection pass ${pass} @ ${new Date().toISOString()} =====`,
-    );
-    try {
-      await run();
-    } catch (error) {
-      console.error(
-        `pass ${pass} failed:`,
-        error instanceof Error ? error.message : error,
-      );
-    }
-    // Persist after every pass (even a failed one), so a restart resumes from
-    // the latest baseline rather than re-establishing it from scratch.
-    saveUnbackedState();
-    if (stopLoop) break;
-    const elapsedMs = Date.now() - startedAt;
-    const waitMs = intervalMs - elapsedMs;
-    if (waitMs > 0) {
+  try {
+    for (let pass = 1; !stopLoop; pass += 1) {
+      if (fillWatcher !== undefined) {
+        console.log('Waiting for the fill feed before the next pass...');
+        try {
+          await fillWatcher.waitUntilConnected();
+        } catch (error) {
+          if (stopLoop) break;
+          throw error;
+        }
+      }
+      const startedAt = Date.now();
       console.log(
-        `pass took ${(elapsedMs / 1000).toFixed(1)}s; sleeping ${(waitMs / 1000).toFixed(1)}s ` +
-          `to keep the ${loopSeconds}s interval (Ctrl-C to stop)`,
+        `\n===== collection pass ${pass} @ ${new Date().toISOString()} =====`,
       );
-      await sleep(waitMs, () => stopLoop);
-    } else {
-      console.log(
-        `pass took ${(elapsedMs / 1000).toFixed(1)}s, over the ${loopSeconds}s interval; ` +
-          `starting the next pass immediately`,
-      );
+      try {
+        await run(fillWatcher);
+      } catch (error) {
+        console.error(`pass ${pass} failed:`, describeError(error));
+      }
+      // Persist after every pass (even a failed one), so a restart resumes from
+      // the latest unbacked-order baseline. Fill state stays memory-only.
+      saveUnbackedState();
+      if (stopLoop) break;
+      const elapsedMs = Date.now() - startedAt;
+      const waitMs = intervalMs - elapsedMs;
+      if (waitMs > 0) {
+        console.log(
+          `pass took ${(elapsedMs / 1000).toFixed(1)}s; sleeping ${(waitMs / 1000).toFixed(1)}s ` +
+            `to keep the ${loopSeconds}s interval (Ctrl-C to stop)`,
+        );
+        await sleep(waitMs, () => stopLoop);
+      } else {
+        console.log(
+          `pass took ${(elapsedMs / 1000).toFixed(1)}s, over the ${loopSeconds}s interval; ` +
+            `starting the next pass immediately`,
+        );
+      }
     }
+  } finally {
+    fillWatcher?.close();
+    process.off('SIGINT', onLoopInterrupt);
   }
   console.log('loop stopped.');
 }

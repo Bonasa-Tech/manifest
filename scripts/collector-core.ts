@@ -55,6 +55,10 @@ const QUOTE_VAULT_OFFSET = 112;
 const NUM_BYTES_ALLOCATED_OFFSET = 152;
 // RestingOrder payload: price(16) atoms(8) seq(8) trader_index(4)
 // last_valid_slot(4) is_bid(1) order_type(1) spread(2) padding(20).
+// price is a u128 of quote atoms per base atom scaled by 10^18, stored as two
+// little-endian u64 words (QuoteAtomsPerBaseAtom keeps 8-byte alignment).
+const ORDER_PRICE_OFFSET = 0;
+const ORDER_BASE_ATOMS_OFFSET = 16;
 const ORDER_SEQUENCE_OFFSET = 24;
 const ORDER_TRADER_INDEX_OFFSET = 32;
 const ORDER_LAST_VALID_SLOT_OFFSET = 36;
@@ -106,17 +110,25 @@ export type MarketPlan = {
   quoteVault: string;
   orders: number;
   seats: number;
-  /** Blocks above the highest live block: the only ones a sweep can truncate. */
+  /** Blocks above the highest live block: all a relocation-free sweep can truncate. */
   freeTailBlocks: number;
-  /** Free blocks between live ones. Only relocation could gather these. */
+  /** Free blocks between live ones. Only relocation can gather these. */
   interiorHoles: number;
-  /** Account size after a sweep, honouring the keep_count + 2 floor. */
+  /**
+   * The u32 relocation budget this plan's sweep will carry: live blocks above
+   * the keep_count + 2 floor, which is exactly the set that must move for the
+   * account to reach that floor. Zero in sweep-only mode, and zero whenever
+   * the free tail alone already reaches the floor, so no node is ever moved
+   * without rent coming back for it.
+   */
+  relocations: number;
+  /** Account size after the sweep, honouring the keep_count + 2 floor. */
   postSpace: number;
   /** Lamports above this market's current rent minimum. */
   excessLamports: bigint;
-  /** Rent released by truncating the free tail. */
-  tailRentLamports: bigint;
-  /** excess + tail rent. Negative is impossible here: see expandsOnDefrag. */
+  /** Rent released by the shrink: the free tail, plus gathered holes when relocating. */
+  reclaimedRentLamports: bigint;
+  /** excess + reclaimed rent. Negative is impossible here: see expandsOnDefrag. */
   recoveredLamports: bigint;
   /**
    * The processor tops a market up to two free blocks BEFORE compacting
@@ -156,7 +168,10 @@ const rentMinimum = (space: number): bigint =>
  * locally. Batches are still simulated before they are sent, which is what
  * actually guards correctness.
  */
-export function planMarket(account: MarketAccount): MarketPlan | null {
+export function planMarket(
+  account: MarketAccount,
+  options: { relocate: boolean } = { relocate: true },
+): MarketPlan | null {
   const { data, lamports, pubkey } = account;
   if (data.length < MARKET_FIXED_SIZE) return null;
   const allocated = data.readUInt32LE(NUM_BYTES_ALLOCATED_OFFSET);
@@ -165,6 +180,7 @@ export function planMarket(account: MarketAccount): MarketPlan | null {
   let orders = 0;
   let seats = 0;
   let frontier = 0;
+  const liveBlocks: number[] = [];
   for (let block = 0; block < blocks; block += 1) {
     const at = MARKET_FIXED_SIZE + block * MARKET_BLOCK_SIZE;
     if (at + MARKET_BLOCK_SIZE > data.length) break;
@@ -172,19 +188,26 @@ export function planMarket(account: MarketAccount): MarketPlan | null {
     if (kind === NODE_TYPE_RESTING_ORDER) orders += 1;
     else if (kind === NODE_TYPE_CLAIMED_SEAT) seats += 1;
     else continue;
+    liveBlocks.push(block);
     frontier = block + 1;
   }
   const live = orders + seats;
   const freeTailBlocks = blocks - frontier;
   const interiorHoles = blocks - live - freeTailBlocks;
 
-  // Mirrors `frontier.max(keep_count + 2)` in market_defrag.rs. With interior
-  // holes the frontier dominates and the tail is all that can go; with none,
-  // the floor binds and the market lands on exactly two free blocks.
-  const newBlocks = Math.max(frontier, live + DEFRAG_SPARE_BLOCKS);
+  // Mirrors `frontier.max(keep_count + 2)` in market_defrag.rs. Without
+  // relocation the frontier dominates wherever interior holes exist and the
+  // tail is all that can go. Relocating moves exactly the live blocks above
+  // the keep_count + 2 floor down into holes, so the frontier lands at the
+  // floor and the gathered holes truncate with the tail.
+  const floor = live + DEFRAG_SPARE_BLOCKS;
+  const relocations = options.relocate
+    ? liveBlocks.filter((block) => block >= floor).length
+    : 0;
+  const newBlocks = options.relocate ? floor : Math.max(frontier, floor);
   const postSpace = MARKET_FIXED_SIZE + newBlocks * MARKET_BLOCK_SIZE;
   const excessLamports = lamports - rentMinimum(data.length);
-  const tailRentLamports = BigInt(
+  const reclaimedRentLamports = BigInt(
     Math.max(0, data.length - postSpace) * LAMPORTS_PER_BYTE_YEAR_EXEMPT,
   );
 
@@ -208,27 +231,21 @@ export function planMarket(account: MarketAccount): MarketPlan | null {
     seats,
     freeTailBlocks,
     interiorHoles,
+    relocations,
     postSpace,
     excessLamports: excessLamports > 0n ? excessLamports : 0n,
-    tailRentLamports,
+    reclaimedRentLamports,
     recoveredLamports:
-      (excessLamports > 0n ? excessLamports : 0n) + tailRentLamports,
+      (excessLamports > 0n ? excessLamports : 0n) + reclaimedRentLamports,
     expandsOnDefrag: blocks - live < DEFRAG_SPARE_BLOCKS,
   };
 }
 
-/**
- * Expired resting orders, which GlobalClean can remove for the gas deposit.
- *
- * Only expiry is detected here. An unbacked global order is also eligible, but
- * establishing that needs the maker's balance from the global account, and
- * getting it wrong wastes a transaction on an Ineligible clean. Expiry is
- * decidable from the market bytes alone.
- *
- * `globalForMint` must contain only global accounts that exist: GlobalClean
- * requires one whose mint matches the order's side (quote for a bid, base for
- * an ask), so an order on a market with no such global cannot be cleaned.
- */
+/** A u128 stored as two little-endian u64 words, as the program stores price. */
+function readU128LE(data: Buffer, at: number): bigint {
+  return data.readBigUInt64LE(at) | (data.readBigUInt64LE(at + 8) << 64n);
+}
+
 /** The order owner pubkey, read from the ClaimedSeat at trader_index. */
 function readMaker(data: Buffer, traderIndex: number): string | null {
   const seat =
@@ -237,14 +254,46 @@ function readMaker(data: Buffer, traderIndex: number): string | null {
   return new PublicKey(data.subarray(seat, seat + 32)).toBase58();
 }
 
+const U64_MAX = (1n << 64n) - 1n;
+const U128_MAX = (1n << 128n) - 1n;
+const PRICE_SCALE = 10n ** 18n;
+
+/**
+ * Global atoms an order needs to be backed, mirroring `required_global_atoms`
+ * in global_clean.rs: an ask is backed in base atoms one-for-one, a bid in
+ * quote atoms at `ceil(price * base_atoms / 10^18)`.
+ *
+ * `null` is the program's `None`: the quote does not fit, which makes the order
+ * eligible regardless of balance (`required.map_or(true, ...)`). The program
+ * reaches that through a u128 overflow or a quote above u64, both checked here
+ * because BigInt has neither limit of its own.
+ */
+export function requiredGlobalAtoms(
+  price: bigint,
+  baseAtoms: bigint,
+  isBid: boolean,
+): bigint | null {
+  if (!isBid) return baseAtoms;
+  const product = price * baseAtoms;
+  if (product > U128_MAX) return null;
+  const quote = (product + PRICE_SCALE - 1n) / PRICE_SCALE;
+  return quote > U64_MAX ? null : quote;
+}
+
 /**
  * Orders GlobalClean can remove.
  *
- * Expired orders are eligible outright. With `includeUnbacked`, non-expired
- * GLOBAL orders are returned too as candidates (kind 'unbacked'): whether they
- * are actually cleanable depends on the maker's live global balance, which the
- * caller confirms by simulating the clean. Non-global, non-expired orders are
- * never cleanable and are skipped.
+ * Expired orders are eligible outright. With `includeUnbacked`, a non-expired
+ * GLOBAL order is returned (kind 'unbacked') only when the maker's balance in
+ * the global for that side is short of what the order needs — the program's own
+ * eligibility test, evaluated against the same bytes the program would read.
+ * Every other order is not cleanable and is skipped.
+ *
+ * Testing it here rather than leaving it to simulation is the difference
+ * between a candidate set of every global order on the program (40,580 on
+ * mainnet, almost all of them perfectly backed) and the few that are actually
+ * cleanable. The caller still simulates what survives, but as a final check on
+ * the read -> send race, not as a search.
  *
  * `globalForMint` must contain only global accounts that exist: GlobalClean
  * needs one whose mint matches the order's side (quote for a bid, base for an
@@ -254,7 +303,7 @@ export function findCleanableOrders(
   plan: MarketPlan,
   data: Buffer,
   nowSlot: number,
-  globalForMint: Map<string, string>,
+  globalForMint: Map<string, GlobalAccount>,
   includeUnbacked = false,
 ): CleanableOrder[] {
   const out: CleanableOrder[] = [];
@@ -296,13 +345,28 @@ export function findCleanableOrders(
       data.readUInt32LE(payload + ORDER_TRADER_INDEX_OFFSET),
     );
     if (maker === null) continue;
+
+    // An expired order is eligible whatever the maker holds. A global one is
+    // eligible only while its backing is short, so apply the program's test
+    // now: a trader with no deposit reads as zero, exactly as the program's
+    // get_balance_atoms does for an evicted one.
+    if (kind === 'unbacked') {
+      const required = requiredGlobalAtoms(
+        readU128LE(data, payload + ORDER_PRICE_OFFSET),
+        data.readBigUInt64LE(payload + ORDER_BASE_ATOMS_OFFSET),
+        isBid,
+      );
+      const balance = global.balances.get(maker) ?? 0n;
+      if (required !== null && balance >= required) continue;
+    }
+
     out.push({
       market: plan.pubkey,
       // The instruction takes a byte offset into the dynamic area, not a
       // block number.
       orderIndex: block * MARKET_BLOCK_SIZE,
       sequenceNumber: data.readBigUInt64LE(payload + ORDER_SEQUENCE_OFFSET),
-      global,
+      global: global.pubkey,
       lastValidSlot,
       maker,
       kind,
@@ -318,10 +382,14 @@ export function createMarketSweepInstruction(
   baseTokenProgram: string,
   quoteTokenProgram: string,
 ): Instruction {
-  // [tag, relocations u32 = 0, seats u32 = 0]. The two zero budgets are what
-  // make this inert: no block moves, no seat is reclaimed.
+  // [tag, relocations u32, seats u32]. The relocation budget is the plan's
+  // exact count of live blocks above the keep_count + 2 floor (zero in
+  // sweep-only mode, making the defrag inert). The seat budget stays zero:
+  // reclaiming a seat out from under the deployed wrapper strands its trader
+  // until a wrapper with seat self-heal ships.
   const data = new Uint8Array(9);
   data[0] = DEFRAG_DISCRIMINANT;
+  new DataView(data.buffer).setUint32(1, plan.relocations, true);
   return {
     accounts: [
       {
@@ -394,6 +462,81 @@ export function selectMarkets(
 }
 
 /**
+ * Which markets a fill-filtered pass may consider at all.
+ *
+ * The fill queue alone cannot find fee revenue: the advanced-order fee is paid
+ * when orders are PLACED (a batch_update carrying global or reverse orders),
+ * which emits no fill, so a market can accumulate fees indefinitely without
+ * ever entering the queue. A market whose accrued excess already clears the
+ * recovery floor is therefore admitted regardless of fills; the queue adds the
+ * recently-filled markets whose recovery is mostly tail rent.
+ */
+export function admitSweepCandidates(
+  plans: readonly MarketPlan[],
+  filledMarkets: ReadonlySet<string>,
+  minRecoveryLamports: bigint,
+): { candidates: MarketPlan[]; filled: number; feeAdmitted: number } {
+  const candidates: MarketPlan[] = [];
+  let filled = 0;
+  let feeAdmitted = 0;
+  for (const plan of plans) {
+    if (filledMarkets.has(plan.pubkey)) {
+      candidates.push(plan);
+      filled += 1;
+    } else if (plan.excessLamports >= minRecoveryLamports) {
+      candidates.push(plan);
+      feeAdmitted += 1;
+    }
+  }
+  return { candidates, filled, feeAdmitted };
+}
+
+export type SelectionBreakdown = {
+  /** Pass every filter below. */
+  qualified: number;
+  /** Defrag would expand the account at the collector's expense. */
+  expands: number;
+  /** No excess and no truncatable tail — e.g. only interior holes freed. */
+  nothingRecoverable: number;
+  /** Recoverable, but under the dust floor. */
+  belowFloor: number;
+  /** Tail-tighten mode only: tail shrinks by fewer blocks than required. */
+  underMinShrink: number;
+};
+
+/**
+ * Why each candidate did or did not qualify, mirroring {@link selectMarkets}
+ * exactly. A pass that plans nothing is otherwise indistinguishable from a
+ * starved fill feed or a selection bug; this names the reason per market.
+ */
+export function sweepSelectionBreakdown(
+  plans: readonly MarketPlan[],
+  options: { minRecoveryLamports: bigint; minShrinkBlocks: number },
+): SelectionBreakdown {
+  const breakdown: SelectionBreakdown = {
+    qualified: 0,
+    expands: 0,
+    nothingRecoverable: 0,
+    belowFloor: 0,
+    underMinShrink: 0,
+  };
+  for (const plan of plans) {
+    if (plan.expandsOnDefrag) breakdown.expands += 1;
+    else if (plan.recoveredLamports === 0n) breakdown.nothingRecoverable += 1;
+    else if (plan.recoveredLamports < options.minRecoveryLamports)
+      breakdown.belowFloor += 1;
+    else if (
+      options.minShrinkBlocks > 0 &&
+      (plan.space - plan.postSpace) / MARKET_BLOCK_SIZE <
+        options.minShrinkBlocks
+    )
+      breakdown.underMinShrink += 1;
+    else breakdown.qualified += 1;
+  }
+  return breakdown;
+}
+
+/**
  * Whether a batch of cleans pays for the transaction that carries it.
  *
  * Each clean returns one gas deposit and the transaction costs one signature,
@@ -418,6 +561,20 @@ export function cleanBatchIsProfitable(
 export const MARKET_FIXED_DISCRIMINANT = 4859840929024028656n;
 export const GLOBAL_FIXED_DISCRIMINANT = 10787423733276977665n;
 const GLOBAL_MINT_OFFSET = 8;
+// GlobalFixed: discriminant(8) mint(32) vault(32) traders_root(4)
+// deposits_root(4) deposits_max(4) free_list_head(4) num_bytes_allocated(4)
+// vault_bump(1) global_bump(1) num_seats_claimed(2) = 96.
+const GLOBAL_FIXED_SIZE = 96;
+const GLOBAL_DEPOSITS_ROOT_OFFSET = 76;
+// The dynamic area is 64-byte blocks: the same 16-byte RBNode header the
+// market uses, then a 48-byte payload. GlobalDeposit is trader(32)
+// balance_atoms(8) padding(8).
+const GLOBAL_BLOCK_SIZE = 64;
+const DEPOSIT_BALANCE_OFFSET = 32;
+// DataIndex::MAX. The certora build uses 0x7FFFFFFF instead, so the walk below
+// treats any out-of-bounds index as a terminator rather than matching on one
+// sentinel value.
+const NIL = 0xffff_ffff;
 
 /** Little-endian u64 discriminant as the base58 bytes a memcmp filter needs. */
 export function discriminantBase58(
@@ -430,16 +587,72 @@ export function discriminantBase58(
 }
 
 /**
- * Mint -> global account address, for every global account that exists.
+ * One global account: its address and every trader's deposited balance.
+ *
+ * The balances are what make an unbacked order decidable off-chain. GlobalClean
+ * accepts a non-expired global order only when the maker's balance in the
+ * global for that side has fallen below what the order needs (global_clean.rs),
+ * so holding the balance map here turns "candidate" from "any global order" —
+ * the whole global book, tens of thousands of orders — into the handful that
+ * the program would actually accept.
+ */
+export type GlobalAccount = {
+  pubkey: string;
+  mint: string;
+  /** trader pubkey -> balance_atoms. Absent means zero: an evicted trader. */
+  balances: Map<string, bigint>;
+};
+
+/**
+ * Every trader's balance, read by walking the global deposits red-black tree.
+ *
+ * The tree is walked rather than the blocks scanned linearly because a freed
+ * block keeps its old bytes: a linear scan would read stale deposits as live
+ * ones and conclude an order is backed when its collateral is long gone. RPC
+ * bytes are untrusted, so a bad index or a cycle has to terminate the walk
+ * instead of looping or reading out of bounds.
+ */
+export function parseGlobalDeposits(data: Buffer): Map<string, bigint> {
+  const balances = new Map<string, bigint>();
+  if (data.length < GLOBAL_FIXED_SIZE) return balances;
+  const root = data.readUInt32LE(GLOBAL_DEPOSITS_ROOT_OFFSET);
+  const dynamic = data.length - GLOBAL_FIXED_SIZE;
+  const seen = new Set<number>();
+  const stack: number[] = [root];
+  while (stack.length > 0) {
+    const index = stack.pop() as number;
+    if (index === NIL) continue;
+    if (index % GLOBAL_BLOCK_SIZE !== 0) continue;
+    if (index + GLOBAL_BLOCK_SIZE > dynamic) continue;
+    if (seen.has(index)) continue;
+    seen.add(index);
+    const node = GLOBAL_FIXED_SIZE + index;
+    stack.push(data.readUInt32LE(node), data.readUInt32LE(node + 4));
+    const payload = node + NODE_PAYLOAD_OFFSET;
+    balances.set(
+      new PublicKey(data.subarray(payload, payload + 32)).toBase58(),
+      data.readBigUInt64LE(payload + DEPOSIT_BALANCE_OFFSET),
+    );
+  }
+  return balances;
+}
+
+/**
+ * Mint -> global account, for every global account that exists.
  *
  * GlobalClean needs a global whose mint matches the order's side, so an order
  * whose mint has no global account is simply not cleanable. Reading the set
  * that exists is cheaper and less error-prone than deriving PDAs and probing.
+ *
+ * Full account data, not just the mint: the deposits tree is what decides
+ * whether a global order is unbacked. There are a few hundred of these and
+ * each is a few KB, so this is far cheaper than the market fetch beside it —
+ * and vastly cheaper than the simulation it replaces.
  */
 export async function fetchGlobalAccounts(
   rpc: <T>(method: string, params: unknown[]) => Promise<T>,
   bs58encode: (b: Buffer) => string,
-): Promise<Map<string, string>> {
+): Promise<Map<string, GlobalAccount>> {
   const accounts = await rpc<
     { pubkey: string; account: { data: [string, 'base64'] } }[]
   >('getProgramAccounts', [
@@ -447,7 +660,6 @@ export async function fetchGlobalAccounts(
     {
       commitment: 'confirmed',
       encoding: 'base64',
-      dataSlice: { offset: 0, length: GLOBAL_MINT_OFFSET + 32 },
       filters: [
         {
           memcmp: {
@@ -458,14 +670,18 @@ export async function fetchGlobalAccounts(
       ],
     },
   ]);
-  const byMint = new Map<string, string>();
+  const byMint = new Map<string, GlobalAccount>();
   for (const { pubkey, account } of accounts) {
     const data = Buffer.from(account.data[0], 'base64');
-    if (data.length < GLOBAL_MINT_OFFSET + 32) continue;
+    if (data.length < GLOBAL_FIXED_SIZE) continue;
     const mint = new PublicKey(
       data.subarray(GLOBAL_MINT_OFFSET, GLOBAL_MINT_OFFSET + 32),
     ).toBase58();
-    byMint.set(mint, pubkey);
+    byMint.set(mint, {
+      pubkey,
+      mint,
+      balances: parseGlobalDeposits(data),
+    });
   }
   return byMint;
 }
@@ -554,9 +770,11 @@ export const MAX_CLEANS_PER_TX = 55;
 // Measured ~1,650 CU per clean on mainnet; 3,000 leaves generous margin.
 const CLEAN_CU_EACH = 3_000;
 // Default ceiling on per-pass unbacked confirmation simulations. Each is one
-// RPC round trip, so an unbounded set (15k+ global orders observed) could take
-// an hour; this keeps a pass short. Overridable via the maxUnbackedSims option.
-export const DEFAULT_MAX_UNBACKED_SIMS = 1_000;
+// RPC round trip, so the cap is what keeps a pass short. 50 is small because
+// the candidates reaching it are already confirmed unbacked from the global
+// balances: the simulation is a last check on the read -> send race, not a
+// search through the book. Overridable via the maxUnbackedSims option.
+export const DEFAULT_MAX_UNBACKED_SIMS = 50;
 
 /**
  * Carried across passes to tell an old, quiet unbacked order from a fast
@@ -568,10 +786,22 @@ export const DEFAULT_MAX_UNBACKED_SIMS = 1_000;
  */
 export type UnbackedTracker = {
   streaks: Map<string, number>;
+  /**
+   * Identity the last pass stopped on; the next resumes after it. Sorting by
+   * how long an order has rested and taking the first `cap` looks fair but is
+   * not: a streak only grows, so the same prefix is picked every pass and
+   * anything behind it is never reached. Resuming past the last one examined
+   * covers the whole set in `ceil(n / cap)` passes whatever the simulations
+   * return. An identity rather than an index because candidates come and go
+   * between passes, which would shift a positional cursor onto an unrelated
+   * order.
+   */
+  cursor: string;
 };
 
 export const createUnbackedTracker = (): UnbackedTracker => ({
   streaks: new Map(),
+  cursor: '',
 });
 
 /**
@@ -583,12 +813,13 @@ export const createUnbackedTracker = (): UnbackedTracker => ({
  * stale orders and sidesteps the read->send race, which only bites orders that
  * turn over quickly.
  *
- * The oldest (longest-resting) candidates come first so the `cap` confirms them
- * and the rest age into a later pass rather than starving. The tracker is
- * rebuilt from only this pass's candidates, so an order that was cancelled or
- * replaced drops out and its successor (a new sequence number) starts over at
- * one. With no tracker, nothing is ever chosen — there is no prior pass to
- * compare against — which is why a single run only sets the baseline.
+ * When more are eligible than the `cap` allows, the pass takes a `cap`-sized
+ * window starting where the last one stopped, so consecutive passes walk the
+ * whole set rather than re-examining one end of it. The tracker is rebuilt from
+ * only this pass's candidates, so an order that was cancelled or replaced drops
+ * out and its successor (a new sequence number) starts over at one. With no
+ * tracker, nothing is ever chosen — there is no prior pass to compare against —
+ * which is why a single run only sets the baseline.
  */
 export function selectStableUnbacked(
   candidates: CleanableOrder[],
@@ -610,16 +841,29 @@ export function selectStableUnbacked(
     const id = identity(order);
     return { order, id, streak: (prior.get(id) ?? 0) + 1 };
   });
+  // Ordered by identity, not by streak: a stable ordering is what makes the
+  // cursor below cover every candidate. Streak order would re-pick the same
+  // prefix forever, since resting one more pass only lengthens a streak.
   const stable = withStreak
     .filter((entry) => entry.streak >= 2)
-    .sort((a, b) => b.streak - a.streak || (a.id < b.id ? -1 : 1));
-  const toConfirm = stable
-    .slice(0, Math.max(0, cap))
-    .map((entry) => entry.order);
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const window = Math.max(0, Math.min(cap, stable.length));
+  // Resume after the identity the last pass stopped on, wrapping to the start
+  // once past the end. A first pass, or a cursor whose order is gone, begins at
+  // the first candidate that sorts after it.
+  const resumeAt = tracker?.cursor ?? '';
+  const after = stable.findIndex((entry) => entry.id > resumeAt);
+  const start = after === -1 ? 0 : after;
+  const toConfirm = Array.from(
+    { length: window },
+    (_unused, offset) => stable[(start + offset) % stable.length].order,
+  );
   if (tracker) {
     tracker.streaks = new Map(
       withStreak.map((entry) => [entry.id, entry.streak]),
     );
+    if (window > 0)
+      tracker.cursor = stable[(start + window - 1) % stable.length].id;
   }
   return {
     toConfirm,
@@ -632,40 +876,58 @@ const MAX_COMPUTE_UNITS = 1_400_000;
 // Mandatory. Without it a multi-leg batch fails MaxLoadedAccountsDataSizeExceeded
 // having consumed zero compute units, which looks like a program bug.
 const MAX_LOADED_ACCOUNTS_DATA_SIZE = 64 * 1024 * 1024;
-const SWEEP_CU_BASE = 3_000;
+// Mirrors scripts/defrag/defrag.mjs, calibrated on the stage-3 mainnet runs:
+// ~1 CU/byte on the largest market, higher per byte on small relocation-heavy
+// ones, so 2.5/byte with a floor keeps headroom. The mark phase scans every
+// allocated block whatever the budgets say, which is why the floor is high and
+// why sweep-only is not materially cheaper to budget for.
+const SWEEP_CU_BASE = 80_000;
 const SWEEP_CU_PER_BYTE = 2.5;
 
 export const sweepComputeUnits = (plan: MarketPlan): number =>
-  Math.ceil(SWEEP_CU_BASE + SWEEP_CU_PER_BYTE * plan.space);
+  Math.min(
+    MAX_COMPUTE_UNITS,
+    Math.ceil(SWEEP_CU_BASE + SWEEP_CU_PER_BYTE * plan.space),
+  );
 
 /**
- * Greedily pack instructions into transactions, bounded by a leg cap and by
- * the real serialized size of the candidate. Size is measured rather than
- * estimated because a transaction that exceeds the limit is rejected outright.
+ * Greedily pack instructions into transactions, bounded by a leg cap, by the
+ * real serialized size of the candidate, and (when `unitsOf` is given) by the
+ * summed compute estimate. Size is measured rather than estimated because a
+ * transaction that exceeds the limit is rejected outright; compute is capped
+ * because a batch whose budget is clipped at the ceiling fails in simulation
+ * and takes the whole pass down with it.
  */
 export function packInstructions<T>(
   items: T[],
   toInstruction: (item: T) => Instruction,
   maxLegs: number,
   measure: (instructions: Instruction[]) => number | null,
+  unitsOf?: (item: T) => number,
+  maxUnits: number = MAX_COMPUTE_UNITS,
 ): T[][] {
   const batches: T[][] = [];
   let current: T[] = [];
+  let currentUnits = 0;
   for (const item of items) {
+    const itemUnits = unitsOf === undefined ? 0 : unitsOf(item);
     if (current.length === 0) {
       current = [item];
+      currentUnits = itemUnits;
       continue;
     }
     const candidate = [...current, item];
     const size =
-      candidate.length <= maxLegs
+      candidate.length <= maxLegs && currentUnits + itemUnits <= maxUnits
         ? measure(candidate.map(toInstruction))
         : null;
     if (size !== null && size <= V1_MAX_SIZE) {
       current = candidate;
+      currentUnits += itemUnits;
     } else {
       batches.push(current);
       current = [item];
+      currentUnits = itemUnits;
     }
   }
   if (current.length > 0) batches.push(current);
@@ -676,6 +938,32 @@ export type CoreCollectionOptions = {
   execute: boolean;
   /** Sweep markets for accrued fees (and any already-free tail). */
   sweepMarkets: boolean;
+  /**
+   * Relocate live blocks down into interior holes so the gathered space
+   * truncates with the tail (the exact per-market budget is computed by
+   * {@link planMarket}). Relocation moves resting-order indices that clients
+   * may hold as hints; the 2026-10-26 retest passed every known client, so it
+   * is the default. False restores the zero-relocation sweep. Seat
+   * reclamation stays off in both modes.
+   */
+  relocate: boolean;
+  /**
+   * When present, the sweep considers these (recently filled) markets plus any
+   * market whose accrued excess clears `minRecoveryLamports` — fees are paid on
+   * order placement, not fills, so they must not be gated on the fill queue
+   * (see {@link admitSweepCandidates}). Other core phases still inspect every
+   * market; this filter is intentionally limited to the zero-relocation market
+   * defrag.
+   */
+  sweepMarketPubkeys?: ReadonlySet<string>;
+  /** Called immediately after a market sweep transaction is confirmed. */
+  onMarketsSwept?: (markets: readonly string[]) => void;
+  /**
+   * Called with markets dropped from the sweep because a mint owner could not
+   * be read (typically a closed mint — permanent). Lets the caller clear them
+   * from its pending-fill queue instead of re-selecting them every pass.
+   */
+  onMarketsUnsweepable?: (markets: readonly string[]) => void;
   /**
    * Require the sweep to truncate at least this many blocks, i.e. target tail
    * tightening specifically rather than fee collection. See the note at the
@@ -719,6 +1007,8 @@ export type CoreCollectionResult = {
   recoveredLamports: bigint;
   cleanRewardLamports: bigint;
   signatures: string[];
+  /** Markets whose sweep transaction was confirmed during this pass. */
+  sweptMarkets: string[];
   /**
    * A clean transaction failed and global clean was stopped for the rest of
    * the pass (the next pass retries from a fresh read). Expected now and then
@@ -807,13 +1097,14 @@ export async function runCoreCollections(
     recoveredLamports: 0n,
     cleanRewardLamports: 0n,
     signatures: [],
+    sweptMarkets: [],
     cleanStoppedEarly: false,
   };
 
   console.log('Fetching core market accounts...');
   const accounts = await fetchMarketAccounts(rpc, bs58encode);
   const plans = accounts
-    .map(planMarket)
+    .map((account) => planMarket(account, { relocate: options.relocate }))
     .filter((plan): plan is MarketPlan => plan !== null);
   result.marketsPlanned = plans.length;
   const dataByMarket = new Map(accounts.map((a) => [a.pubkey, a.data]));
@@ -823,8 +1114,23 @@ export async function runCoreCollections(
     `${plans.length} markets read; ${expanders} excluded because defrag would expand them at the collector's expense`,
   );
 
+  let sweepCandidates: MarketPlan[];
+  if (options.sweepMarketPubkeys === undefined) {
+    sweepCandidates = plans;
+  } else {
+    const admitted = admitSweepCandidates(
+      plans,
+      options.sweepMarketPubkeys,
+      options.minRecoveryLamports,
+    );
+    sweepCandidates = admitted.candidates;
+    console.log(
+      `Fill filter: ${admitted.filled}/${plans.length} markets filled since their last confirmed sweep, ` +
+        `plus ${admitted.feeAdmitted} admitted on accrued fees`,
+    );
+  }
   let selected = options.sweepMarkets
-    ? selectMarkets(plans, {
+    ? selectMarkets(sweepCandidates, {
         minRecoveryLamports: options.minRecoveryLamports,
         minShrinkBlocks: options.minShrinkBlocks,
       })
@@ -836,14 +1142,33 @@ export async function runCoreCollections(
     (sum, plan) => sum + plan.recoveredLamports,
     0n,
   );
-  const tailTotal = selected.reduce(
-    (sum, plan) => sum + plan.tailRentLamports,
+  const reclaimedTotal = selected.reduce(
+    (sum, plan) => sum + plan.reclaimedRentLamports,
     0n,
   );
+  const relocationTotal = selected.reduce(
+    (sum, plan) => sum + plan.relocations,
+    0,
+  );
   if (options.sweepMarkets) {
+    const breakdown = sweepSelectionBreakdown(sweepCandidates, {
+      minRecoveryLamports: options.minRecoveryLamports,
+      minShrinkBlocks: options.minShrinkBlocks,
+    });
+    const capped = breakdown.qualified - selected.length;
+    console.log(
+      `  of ${sweepCandidates.length} candidates: ${breakdown.qualified} qualified` +
+        (capped > 0 ? ` (${capped} over --max-markets)` : '') +
+        `, ${breakdown.nothingRecoverable} nothing recoverable, ` +
+        `${breakdown.belowFloor} below floor, ${breakdown.expands} would expand` +
+        (options.minShrinkBlocks > 0
+          ? `, ${breakdown.underMinShrink} under min-shrink`
+          : ''),
+    );
     console.log(
       `Sweeping ${selected.length} markets: ${Number(sweepTotal) / 1e9} SOL ` +
-        `(${Number(sweepTotal - tailTotal) / 1e9} accrued fees, ${Number(tailTotal) / 1e9} tail rent` +
+        `(${Number(sweepTotal - reclaimedTotal) / 1e9} accrued fees, ${Number(reclaimedTotal) / 1e9} reclaimed rent, ` +
+        `${options.relocate ? `${relocationTotal} relocations` : 'sweep-only'}` +
         `${options.minShrinkBlocks > 0 ? `, min-shrink ${options.minShrinkBlocks} blocks` : ''})`,
     );
   }
@@ -876,11 +1201,14 @@ export async function runCoreCollections(
     let kept = candidates.filter((c) => !options.skipTraders.has(c.maker));
     const skipped = beforeSkip - kept.length;
 
-    // Expired orders are eligible outright. Unbacked candidates are only
-    // eligible if the maker's global balance has fallen short, which the
-    // program alone can judge: simulate each one and keep only those the
-    // program would accept. One dummy blockhash serves every sim
-    // (replaceRecentBlockhash), so this is N cheap simulateTransaction calls.
+    // Expired orders are eligible outright. An unbacked one has already been
+    // measured against the maker's global balance in findCleanableOrders, so
+    // what arrives here is what the program would accept as of the read. The
+    // simulation is the guard on the gap between read and send: the maker can
+    // top up, or the order can be cancelled and its block recycled, in which
+    // case the clean would fail and take its whole batch down. One dummy
+    // blockhash serves every sim (replaceRecentBlockhash), so these are cheap
+    // simulateTransaction calls — but each is a round trip, hence the cap.
     const expired = kept.filter((c) => c.kind === 'expired');
     const unbackedCandidates = kept.filter((c) => c.kind === 'unbacked');
     const unbacked: CleanableOrder[] = [];
@@ -892,12 +1220,12 @@ export async function runCoreCollections(
         cap,
       );
       console.log(
-        `${unbackedCandidates.length} unbacked candidates: ${selection.stable} unchanged since last pass` +
+        `${unbackedCandidates.length} unbacked orders: ${selection.stable} unchanged since last pass` +
           (selection.freshlySeen > 0
             ? `, ${selection.freshlySeen} new or changed (not cleaned this pass)`
             : '') +
           (selection.overCap > 0
-            ? `, ${selection.overCap} over the ${cap}-sim cap (deferred)`
+            ? `, ${selection.overCap} past the ${cap}-sim cap (next pass resumes there)`
             : '') +
           `; confirming ${selection.toConfirm.length} by simulation...`,
       );
@@ -911,6 +1239,12 @@ export async function runCoreCollections(
         if (sim.err === null || sim.err === undefined) unbacked.push(order);
       }
     }
+    // Expired first, and the packer preserves this order, so expired orders
+    // fill the earliest clean transactions. That matters because the first
+    // clean batch that fails stops global clean for the whole pass: the
+    // unambiguous orders (expiry is decidable from the market bytes, with a
+    // 1,500-slot buffer behind it) should be banked before the ones whose
+    // eligibility depends on a balance that a maker can top up mid-pass.
     kept = [...expired, ...unbacked];
 
     const byMaker = new Map<string, { expired: number; unbacked: number }>();
@@ -959,6 +1293,15 @@ export async function runCoreCollections(
     console.warn(
       `Excluding ${selected.length - sweepable.length} markets whose mint owner could not be read`,
     );
+    options.onMarketsUnsweepable?.(
+      selected
+        .filter(
+          (plan) =>
+            !tokenPrograms.has(plan.baseMint) ||
+            !tokenPrograms.has(plan.quoteMint),
+        )
+        .map((plan) => plan.pubkey),
+    );
   }
 
   const sweepInstruction = (plan: MarketPlan): Instruction =>
@@ -976,6 +1319,7 @@ export async function runCoreCollections(
     sweepInstruction,
     MAX_SWEEPS_PER_TX,
     deps.measure,
+    sweepComputeUnits,
   );
   const cleanBatches = packInstructions(
     cleans,
@@ -1006,6 +1350,8 @@ export async function runCoreCollections(
      * the rest of the pass.
      */
     cleanItems?: CleanableOrder[];
+    /** The markets behind a sweep work item. */
+    sweepItems?: MarketPlan[];
   };
   const work: Work[] = [
     // Cleans first: cheap, and they free blocks a later sweep can truncate.
@@ -1028,6 +1374,7 @@ export async function runCoreCollections(
       recovered: batch.reduce((sum, plan) => sum + plan.recoveredLamports, 0n),
       reward: 0n,
       optional: false,
+      sweepItems: batch,
     })),
   ];
 
@@ -1154,6 +1501,11 @@ export async function runCoreCollections(
     result.recoveredLamports += item.recovered;
     result.cleanRewardLamports += item.reward;
     result.signatures.push(signature);
+    if (item.sweepItems !== undefined) {
+      const sweptMarkets = item.sweepItems.map((plan) => plan.pubkey);
+      result.sweptMarkets.push(...sweptMarkets);
+      options.onMarketsSwept?.(sweptMarkets);
+    }
     console.log(
       `[${index + 1}/${work.length}] ${item.label}: ${Number(item.recovered + item.reward) / 1e9} SOL, ${signature}`,
     );

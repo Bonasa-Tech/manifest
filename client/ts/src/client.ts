@@ -112,7 +112,7 @@ export class ManifestClient {
     // First try the stats server API for faster lookup
     try {
       const response = await fetch(
-        `https://mfx-stats-mainnet.fly.dev/wrapper?owner=${payerPub.toBase58()}`,
+        `https://mfx-stats-mainnet-bonasa.fly.dev/wrapper?owner=${payerPub.toBase58()}`,
         { signal: AbortSignal.timeout(5_000) },
       );
       if (response.ok) {
@@ -205,7 +205,7 @@ export class ManifestClient {
   ): Promise<PublicKey[]> {
     if (useApi) {
       const responseJson = (await (
-        await fetch('https://mfx-stats-mainnet.fly.dev/tickers')
+        await fetch('https://mfx-stats-mainnet-bonasa.fly.dev/tickers')
       ).json()) as any[];
       const tickers: PublicKey[] = responseJson
         .filter((ticker) => {
@@ -561,15 +561,6 @@ export class ManifestClient {
     marketPk: PublicKey,
     trader: PublicKey,
   ): Promise<ManifestClient> {
-    const { setupNeeded } = await this.getSetupIxs(
-      connection,
-      marketPk,
-      trader,
-    );
-    if (setupNeeded) {
-      throw new Error('setup ixs need to be executed first');
-    }
-
     const marketObject: Market = await Market.loadFromAddress({
       connection: connection,
       address: marketPk,
@@ -597,15 +588,26 @@ export class ManifestClient {
     );
 
     if (!userWrapper) {
-      throw new Error(
-        'userWrapper is null even though setupNeeded is false. This should never happen.',
-      );
+      throw new Error('setup ixs need to be executed first');
     }
 
     const wrapper = await Wrapper.loadFromAddress({
       connection,
       address: userWrapper.pubkey,
     });
+    // Deliberately looser than getSetupIxs. A seat that defrag moved leaves
+    // the wrapper's cached trader index stale, but deposit, withdraw and
+    // batch update re-sync that index on chain before using it, so the
+    // client is still usable (withdraw in particular must keep working).
+    // Only a missing market entry or a harvested seat needs ClaimSeat first.
+    const hasMarketInfo: boolean =
+      wrapper.marketInfoForMarket(marketPk) !== null;
+    const hasSeat: boolean = marketObject
+      .claimedSeats()
+      .some((seat) => seat.publicKey.equals(trader));
+    if (!hasMarketInfo || !hasSeat) {
+      throw new Error('setup ixs need to be executed first');
+    }
     const baseGlobal: Global | null = await Global.loadFromAddress({
       connection,
       address: getGlobalAddress(baseMint.address),
@@ -990,6 +992,8 @@ export class ManifestClient {
         wrapperState: this.wrapper.address,
         mint,
         tokenProgram: is22 ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID,
+        // Funds the seat claim if defrag reclaimed this trader's seat.
+        systemProgram: SystemProgram.programId,
       },
       {
         params: {
@@ -1055,6 +1059,8 @@ export class ManifestClient {
         wrapperState: this.wrapper.address,
         mint,
         tokenProgram: is22 ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID,
+        // Funds the seat claim if defrag reclaimed this trader's seat.
+        systemProgram: SystemProgram.programId,
       },
       {
         params: {

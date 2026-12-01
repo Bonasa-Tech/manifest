@@ -6,10 +6,14 @@
  */
 import { PublicKey } from '@solana/web3.js';
 import * as assert from 'node:assert/strict';
+import { WebSocketServer } from 'ws';
 import {
+  PendingFillMarkets,
+  createFillWatcher,
   estimateBatchDefragCu,
   estimateDefragCu,
   packCollectTransactions,
+  splitBatch,
 } from './collect-wrapper-fees';
 
 // Mirrors the script's own constants; a copy here fails the test if either
@@ -47,7 +51,7 @@ function wrapper(index: number, space: number): TestWrapper {
   };
 }
 
-const tests: [string, () => void][] = [
+const tests: [string, () => void | Promise<void>][] = [
   [
     'a small wrapper no longer reserves a fiftieth of the budget',
     () => {
@@ -127,6 +131,44 @@ const tests: [string, () => void][] = [
     },
   ],
   [
+    'a large wrapper does not strand the small ones in front of it',
+    () => {
+      // The shape that wasted transactions on mainnet: wrappers arrive ordered
+      // by lamports recovered, so cheap and expensive ones interleave. A
+      // forward-only pass closed a transaction at every large wrapper and left
+      // each small one alone, sending this as five transactions.
+      const wrappers = [
+        wrapper(0, 1_600),
+        wrapper(1, MEASURED_LARGEST_WRAPPER_SPACE),
+        wrapper(2, 1_600),
+        wrapper(3, MEASURED_LARGEST_WRAPPER_SPACE),
+        wrapper(4, 1_600),
+      ];
+      const batches = packCollectTransactions(
+        wrappers,
+        COLLECTOR,
+        undefined,
+        true,
+      );
+      assert.equal(batches.length, 3, 'the three small wrappers should share');
+      assert.deepEqual(
+        batches.map((batch) => batch.length),
+        [3, 1, 1],
+      );
+      assert.deepEqual(
+        batches[0].map(({ space }) => space),
+        [1_600, 1_600, 1_600],
+      );
+      // Still in value order within the transaction that collects them.
+      assert.deepEqual(
+        batches[0].map(({ pubkey }) => pubkey.toBase58()),
+        [wrappers[0], wrappers[2], wrappers[4]].map(({ pubkey }) =>
+          pubkey.toBase58(),
+        ),
+      );
+    },
+  ],
+  [
     'no batch is packed past the compute budget',
     () => {
       const sizes = [928, 1_600, 4_288, 8_128, 36_352, 290_752, 618_304];
@@ -158,6 +200,41 @@ const tests: [string, () => void][] = [
     },
   ],
   [
+    'a failed batch halves instead of ending the run',
+    () => {
+      // Packing backfills low-value wrappers into earlier transactions, so a
+      // simulation failure must not be fatal: a cheap wrapper that always
+      // fails would otherwise sit in the first transaction of every pass and
+      // block every wrapper behind it, high-value ones included. Halving
+      // isolates one bad wrapper and also shrinks a batch whose compute
+      // estimate was too low, without having to tell those apart.
+      const batch = Array.from({ length: 7 }, (_, at) => wrapper(at, 1_600));
+      const [first, second] = splitBatch(batch);
+      assert.equal(first.length, 4);
+      assert.equal(second.length, 3);
+      assert.deepEqual(
+        [...first, ...second].map(({ pubkey }) => pubkey.toBase58()),
+        batch.map(({ pubkey }) => pubkey.toBase58()),
+        'halving must preserve order and lose nothing',
+      );
+
+      // Halving a pair isolates each one, which is what bottoms out at a
+      // single wrapper the run can report and skip.
+      assert.deepEqual(
+        splitBatch(batch.slice(0, 2)).map((half) => half.length),
+        [1, 1],
+      );
+      // Repeated halving terminates: every split is strictly smaller.
+      let longest = batch;
+      for (let step = 0; step < 10 && longest.length > 1; step += 1) {
+        const [half] = splitBatch(longest);
+        assert.ok(half.length < longest.length, 'split did not shrink');
+        longest = half;
+      }
+      assert.equal(longest.length, 1);
+    },
+  ],
+  [
     'the explicit cap still wins',
     () => {
       const wrappers = Array.from({ length: 50 }, (_, at) =>
@@ -186,18 +263,154 @@ const tests: [string, () => void][] = [
       assert.equal(estimateBatchDefragCu(batches[0], false), 0);
     },
   ],
+  [
+    'a confirmed sweep clears only fills that preceded that sweep',
+    () => {
+      const pending = new PendingFillMarkets();
+      pending.record('market-a');
+      const beforeSweep = pending.snapshot();
+
+      // This second fill lands while the transaction built from beforeSweep
+      // is in flight, so acknowledging that transaction must not drop it.
+      pending.record('market-a');
+      assert.equal(pending.acknowledge(['market-a'], beforeSweep), 0);
+      assert.equal(pending.size, 1);
+
+      const nextSweep = pending.snapshot();
+      assert.equal(pending.acknowledge(['market-a'], nextSweep), 1);
+      assert.equal(pending.size, 0);
+    },
+  ],
+  [
+    'observation stats drain counts fills and distinct new markets',
+    () => {
+      const pending = new PendingFillMarkets();
+      pending.record('market-a');
+      pending.record('market-a');
+      pending.record('market-b');
+      assert.deepEqual(pending.drainObservationStats(), {
+        fills: 3,
+        marketsAdded: 2,
+      });
+      // Draining resets the window; a re-fill of a still-pending market is a
+      // fill but not a new market.
+      pending.record('market-a');
+      assert.deepEqual(pending.drainObservationStats(), {
+        fills: 1,
+        marketsAdded: 0,
+      });
+    },
+  ],
+  [
+    'a silent socket is terminated by the keepalive and reconnects',
+    async () => {
+      // autoPong: false makes the server swallow pings, which is exactly what
+      // a half-open connection looks like from the client's side.
+      const server = new WebSocketServer({
+        port: 0,
+        host: '127.0.0.1',
+        autoPong: false,
+      });
+      await new Promise<void>((resolve) => server.once('listening', resolve));
+      const address = server.address();
+      assert.ok(address !== null && typeof address === 'object');
+
+      let connections = 0;
+      server.on('connection', () => {
+        connections += 1;
+      });
+
+      const watcher = createFillWatcher(`ws://127.0.0.1:${address.port}`, 100);
+      const waitFor = async (condition: () => boolean, timeoutMs = 4_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!condition()) {
+          if (Date.now() >= deadline) throw new Error('condition timed out');
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      };
+
+      try {
+        await watcher.waitUntilConnected();
+        assert.equal(connections, 1);
+        await waitFor(() => connections >= 2);
+      } finally {
+        watcher.close();
+        for (const socket of server.clients) socket.terminate();
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+      }
+    },
+  ],
+  [
+    'the integrated fill watcher owns one reconnecting socket',
+    async () => {
+      const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+      await new Promise<void>((resolve) => server.once('listening', resolve));
+      const address = server.address();
+      assert.ok(address !== null && typeof address === 'object');
+
+      let connections = 0;
+      let activeConnections = 0;
+      let maximumActiveConnections = 0;
+      server.on('connection', (socket) => {
+        connections += 1;
+        activeConnections += 1;
+        maximumActiveConnections = Math.max(
+          maximumActiveConnections,
+          activeConnections,
+        );
+        socket.once('close', () => {
+          activeConnections -= 1;
+        });
+      });
+
+      const watcher = createFillWatcher(`ws://127.0.0.1:${address.port}`);
+      const waitFor = async (condition: () => boolean, timeoutMs = 4_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!condition()) {
+          if (Date.now() >= deadline) throw new Error('condition timed out');
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      };
+
+      try {
+        await watcher.waitUntilConnected();
+        assert.equal(connections, 1);
+        for (const socket of server.clients) {
+          socket.send(JSON.stringify({ market: 'market-a', slot: 123 }));
+        }
+        await waitFor(() => watcher.snapshot().has('market-a'));
+        assert.equal(watcher.snapshot().size, 1);
+
+        for (const socket of server.clients) socket.close();
+        await waitFor(() => connections === 2);
+        assert.equal(maximumActiveConnections, 1);
+      } finally {
+        watcher.close();
+        for (const socket of server.clients) socket.terminate();
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+      }
+    },
+  ],
 ];
 
-let failures = 0;
-for (const [name, body] of tests) {
-  try {
-    body();
-    console.log(`  ok  ${name}`);
-  } catch (error) {
-    failures += 1;
-    console.error(`FAIL  ${name}`);
-    console.error(`      ${error instanceof Error ? error.message : error}`);
+async function main(): Promise<void> {
+  let failures = 0;
+  for (const [name, body] of tests) {
+    try {
+      await body();
+      console.log(`  ok  ${name}`);
+    } catch (error) {
+      failures += 1;
+      console.error(`FAIL  ${name}`);
+      console.error(`      ${error instanceof Error ? error.message : error}`);
+    }
   }
+  console.log(`\n${tests.length - failures}/${tests.length} passed`);
+  if (failures > 0) process.exit(1);
 }
-console.log(`\n${tests.length - failures}/${tests.length} passed`);
-if (failures > 0) process.exit(1);
+
+void main();
