@@ -1,5 +1,5 @@
 # Manifest V2 report, section 3. Each companion claim has its own verdict.
-# Statements describe the assessed behavior, including when current Rust has changed.
+# R14 and R15 track the current stale-hint fallback; the other claims follow the report.
 
 # R01 — Insert a fresh order (Representation.insert)
 [requested_properties.r01_representation_insert]
@@ -380,39 +380,30 @@ Conditions and conclusions from the assessed claim, in declaration order:
 - Hinted cancellation has the indexed-call outcome
 '''
 
-# R14 — Reject a wrong cancellation owner (Authorization.wrongTrader)
+# R14 — Batch cancellation fallback (wrong trader)
 [requested_properties.r14_authorization_wrong_trader]
 kind = "natural_language"
+assumptions = "The cancellation hint is aligned and identifies a current, in-bounds resting order; the resting order belongs to a different trader."
 property = '''
-A current aligned order and a different selected trader take the exact wrong-trader diagnostic
-and error branch, under the specified diagnostic response. Reject a cancellation hint for
-another trader.
-
-Conditions and conclusions from the assessed claim, in declaration order:
-- The cancellation request supplies this index hint
-- The index is aligned to an 80-byte block
-- The full order node is stored at the hinted index
-- The payload tag identifies a resting order
-- The selected trader does not own this order
-- Execution takes the exact wrong-trader rejection path
+In process_batch_update_core, compare this single cancellation with the identical request
+with order_index_hint omitted, starting from the same valid market and account state and
+with the same external responses. Both must return the same success or error and have
+the same account effects. On success the cancellation removes the selected trader's
+order with the requested sequence number. The unrelated order at the hinted index
+remains on the book with its original owner, sequence, price and remaining quantity.
 '''
 
-# R15 — Reject a wrong cancellation sequence (Authorization.wrongSequence)
+# R15 — Batch cancellation fallback (wrong sequence)
 [requested_properties.r15_authorization_wrong_sequence]
 kind = "natural_language"
+assumptions = "The cancellation hint is aligned and identifies a current, in-bounds resting order; the resting order belongs to the selected trader but has a different sequence number."
 property = '''
-A current aligned order and correct trader with a different sequence take the exact wrong-
-sequence diagnostic and error branch, under the specified diagnostic response. Reject a
-cancellation hint for another sequence.
-
-Conditions and conclusions from the assessed claim, in declaration order:
-- The cancellation request supplies this index hint
-- The index is aligned to an 80-byte block
-- The full order node is stored at the hinted index
-- The payload tag identifies a resting order
-- The selected trader owns this order
-- The requested sequence differs from the stored one
-- Execution takes the wrong-sequence rejection path
+In process_batch_update_core, compare this single cancellation with the identical request
+with order_index_hint omitted, starting from the same valid market and account state and
+with the same external responses. Both must return the same success or error and have
+the same account effects. On success the cancellation removes the selected trader's
+order with the requested sequence number. The unrelated order at the hinted index
+remains on the book with its original owner, sequence, price and remaining quantity.
 '''
 
 # R16 — Matching identity and complete state (Matching.identity)
