@@ -32,7 +32,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install 'aristotlelib==3.4.0'
+      - run: python -m pip install 'aristotlelib==3.4.0' 'tomli-w==1.2.0'
       - run: bash scripts/aristotle-ci.sh
         env:
           ARISTOTLE_API_KEY: ${{ secrets.ARISTOTLE_API_KEY }}
