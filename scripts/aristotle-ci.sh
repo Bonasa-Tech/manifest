@@ -2,7 +2,7 @@
 # Build a standalone two-crate workspace from the tracked production inputs.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-scratch=$(mktemp -d)
+scratch=$(mktemp -d "$PWD/.aristotle-ci.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
 git ls-files -z -- \
@@ -26,4 +26,5 @@ cargo check --locked --workspace --lib
 git init -q
 git add -- Cargo.toml Cargo.lock rust-toolchain.toml lib programs aristotle.toml
 git -c user.name=CI -c user.email=ci@localhost commit -qm "Manifest source $revision"
-aristotle ci --name "Manifest verification at $revision" --fail-on no-verdict "$@"
+cd - > /dev/null
+aristotle ci --directory "$project" --name "Manifest verification at $revision" --fail-on no-verdict "$@"
