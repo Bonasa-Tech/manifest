@@ -152,8 +152,8 @@ pub(crate) fn process_swap_core(
     // free block for the reverse order.
     expand_market_if_needed(&payer, &market)?;
 
-    let market_data: &mut RefMut<[u8]> = &mut market.try_borrow_mut()?;
-    let mut dynamic_account: MarketRefMut = get_mut_dynamic_account(market_data);
+    let mut market_data: RefMut<[u8]> = market.try_borrow_mut()?;
+    let mut dynamic_account: MarketRefMut = get_mut_dynamic_account(&mut market_data);
 
     let SwapParams {
         in_atoms,
@@ -467,12 +467,16 @@ pub(crate) fn process_swap_core(
         dynamic_account.withdraw(trader_index, extra_base_atoms.as_u64(), true)?;
         dynamic_account.withdraw(trader_index, extra_quote_atoms.as_u64(), false)?;
     }
-    // Verify that there wasnt a reverse order that took the only spare block.
-    require!(
-        dynamic_account.has_free_block(),
-        ManifestError::InvalidFreeList,
-        "Cannot swap against a reverse order unless there is a free block"
-    )?;
+    let needs_expand: bool = !dynamic_account.has_free_block();
+    drop(market_data);
+    // If a seated swap partially filled a reverse order and consumed the
+    // market's last free block, expand to restore the one-free-block invariant
+    // rather than failing with InvalidFreeList. This runs before
+    // `settle_global_gas_refunds` so its system-program CPI precedes direct
+    // lamport settlement.
+    if needs_expand {
+        expand_market_if_needed(&payer, &market)?;
+    }
 
     emit_stack(PlaceOrderLogV2 {
         market: *market.pubkey(),

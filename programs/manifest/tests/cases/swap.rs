@@ -4765,3 +4765,81 @@ async fn swap_quote_in_succeeds_past_dust_priced_ask_test() -> anyhow::Result<()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn swap_seated_partial_fill_reverse_order_with_single_free_block_test() -> anyhow::Result<()>
+{
+    use hypertree::HyperTreeValueIteratorTrait;
+
+    let mut test_fixture: TestFixture = TestFixture::new().await;
+
+    // Maker claims a seat, deposits SOL, and rests a single Reverse ask.
+    // BatchUpdate replenishes at most one block per batch, leaving exactly one
+    // free block on the market.
+    let maker_keypair: Keypair = test_fixture.second_keypair.insecure_clone();
+    test_fixture.claim_seat_for_keypair(&maker_keypair).await?;
+    test_fixture
+        .deposit_for_keypair(Token::SOL, 2 * SOL_UNIT_SIZE, &maker_keypair)
+        .await?;
+
+    // Taker (payer) already has a seat on the market.
+    test_fixture.claim_seat().await?;
+
+    // Place a Reverse ask for 2 SOL @ 100 USDC/SOL (price = 1e-1 quote/base).
+    test_fixture
+        .place_order_for_keypair(
+            Side::Ask,
+            2 * SOL_UNIT_SIZE,
+            1,
+            -1,
+            100,
+            OrderType::Reverse,
+            &maker_keypair,
+        )
+        .await?;
+
+    test_fixture.market_fixture.reload().await;
+    assert_eq!(
+        test_fixture.market_fixture.market.free_blocks_short_of_n(2),
+        Some(1),
+        "expected exactly one free block before the seated swap"
+    );
+
+    // Seated swapper buys 1 SOL (half of the 2 SOL reverse ask), causing the
+    // reverse come-back bid to consume the lone free block. Swap must expand
+    // to restore the one-free-block invariant rather than failing with
+    // InvalidFreeList.
+    test_fixture
+        .usdc_mint_fixture
+        .mint_to(&test_fixture.payer_usdc_fixture.key, 100 * USDC_UNIT_SIZE)
+        .await;
+    test_fixture
+        .swap(100 * USDC_UNIT_SIZE, SOL_UNIT_SIZE, false, true)
+        .await?;
+
+    test_fixture.market_fixture.reload().await;
+    assert!(
+        test_fixture.market_fixture.market.has_free_block(),
+        "market must retain a free block after seated partial reverse swap"
+    );
+    assert_eq!(
+        test_fixture
+            .market_fixture
+            .market
+            .get_asks()
+            .iter::<RestingOrder>()
+            .count(),
+        1
+    );
+    assert_eq!(
+        test_fixture
+            .market_fixture
+            .market
+            .get_bids()
+            .iter::<RestingOrder>()
+            .count(),
+        1
+    );
+
+    Ok(())
+}
