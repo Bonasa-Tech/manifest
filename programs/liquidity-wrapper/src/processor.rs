@@ -33,9 +33,8 @@ use solana_system_interface::instruction as system_instruction;
 use spl_token_2022::{
     extension::{
         default_account_state::DefaultAccountState, mint_close_authority::MintCloseAuthority,
-        non_transferable::NonTransferable,
-        transfer_fee::TransferFeeConfig, transfer_hook::TransferHook, BaseStateWithExtensions,
-        StateWithExtensions,
+        non_transferable::NonTransferable, transfer_fee::TransferFeeConfig,
+        transfer_hook::TransferHook, BaseStateWithExtensions, StateWithExtensions,
     },
     state::{Account as TokenAccount, AccountState, Mint},
 };
@@ -61,8 +60,7 @@ pub const MAX_ORDERS_PER_BATCH: usize = (MAX_RETURN_DATA - 4) / 12;
 /// two more, all within the 10 KiB an instruction may grow an account by.
 /// The client picks how many to send, up to this, to fit its compute budget;
 /// a transaction can carry several PlaceOrders.
-pub const MAX_ORDERS_PER_PLACE: usize =
-    MAX_PERMITTED_DATA_INCREASE / MARKET_BLOCK_SIZE - 5 - 2;
+pub const MAX_ORDERS_PER_PLACE: usize = MAX_PERMITTED_DATA_INCREASE / MARKET_BLOCK_SIZE - 5 - 2;
 
 /// Below this many tenths of a basis point a reverse order is ReverseTight,
 /// whose spread counts in 1e-8 instead of 1e-5 (and so tops out at 6.5535
@@ -373,13 +371,14 @@ impl<'a> Open<'a> {
     }
 
     /// The closing price: the first CancelOrders or ClosePosition records
-    /// `price`, and every later one keeps what it found, so the snapshot
-    /// prices the position as of when its unwinding began.
+    /// `price`, which must be set and in range, and every later one keeps
+    /// what it found, whatever it sent, so the snapshot prices the position
+    /// as of when its unwinding began.
     fn closing_price(&self, price: Price) -> Result<Price, ProgramError> {
         let mut bytes = self.position.try_borrow_mut()?;
         let state: &mut Position = bytemuck::from_bytes_mut(&mut bytes[..POSITION_HEADER_SIZE]);
         if !state.closed_with.price.is_set() {
-            state.closed_with.price = price;
+            state.closed_with.price = price.checked()?;
         }
         Ok(state.closed_with.price)
     }
@@ -1031,15 +1030,16 @@ pub(crate) fn process_cancel_orders(
     Ok(())
 }
 
-/// CancelOrders' and ClosePosition's data: the closing price, then the market
-/// indices of the seat's orders to cancel.
+/// CancelOrders' and ClosePosition's data: the closing price, checked only
+/// where it is recorded, then the market indices of the seat's orders to
+/// cancel.
 fn closing_data(data: &[u8]) -> Result<(Price, Vec<DataIndex>), ProgramError> {
     if data.len() < PRICE_BYTES || !(data.len() - PRICE_BYTES).is_multiple_of(4) {
         return Err(ProgramError::InvalidInstructionData);
     }
     let (price, indices) = data.split_at(PRICE_BYTES);
     Ok((
-        Price::read(price)?,
+        Price::read_unchecked(price),
         indices
             .chunks_exact(4)
             .map(|b| DataIndex::from_le_bytes(b.try_into().unwrap()))

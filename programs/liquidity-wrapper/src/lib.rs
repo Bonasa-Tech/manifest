@@ -41,7 +41,7 @@ security_txt! {
     auditors: ""
 }
 
-declare_id!("C49XDn78cDqgo9fhjXUuLJB1N5pDxVyCPWYHUe2FBjHo");
+declare_id!("LmNFSyRwGNzN8VxzoUXkFr8zr6qDjDJQjGqz9krEEFT");
 
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::program_entrypoint!(process_instruction, 20);

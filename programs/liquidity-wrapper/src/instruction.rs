@@ -72,8 +72,9 @@ pub enum PositionInstruction {
     #[account(19, writable, name = "quote_global_vault", desc = "Quote global vault")]
     PlaceOrders = 1,
 
-    /// Data: closing price (mantissa u32, exponent i8), set, ignored once a
-    /// CancelOrders or ClosePosition recorded one; then u32 market indices
+    /// Data: closing price (mantissa u32, exponent i8), set, unless a
+    /// CancelOrders or ClosePosition recorded one already, when it is ignored
+    /// and may be left zero; then u32 market indices
     /// of the seat's orders, as for CancelOrders.
     ///
     /// Cancels the seat's orders at these indices, withdraws the seat's
@@ -107,9 +108,10 @@ pub enum PositionInstruction {
     #[account(15, name = "quote_token_program", desc = "Token program(22) quote")]
     ClosePosition = 2,
 
-    /// Data: closing price (mantissa u32, exponent i8), set, then u32 market
-    /// indices of the seat's orders, strictly increasing, little-endian, to
-    /// the end.
+    /// Data: closing price (mantissa u32, exponent i8), set, unless a
+    /// CancelOrders or ClosePosition recorded one already, when it is ignored
+    /// and may be left zero; then u32 market indices of the seat's orders,
+    /// strictly increasing, little-endian, to the end.
     ///
     /// Cancels the seat's orders at these indices, for ladders too long to
     /// cancel inside one ClosePosition. Its cost follows the list, not the

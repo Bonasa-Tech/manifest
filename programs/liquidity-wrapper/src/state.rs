@@ -60,14 +60,23 @@ impl Price {
     /// A price from instruction data; it must be set and its exponent in
     /// range.
     pub fn read(bytes: &[u8]) -> Result<Self, ProgramError> {
-        let price = Price::new(
+        Price::read_unchecked(bytes).checked()
+    }
+
+    /// A price from instruction data as it stands, for when it may go unused.
+    pub fn read_unchecked(bytes: &[u8]) -> Self {
+        Price::new(
             u32::from_le_bytes(bytes[..4].try_into().unwrap()),
             bytes[4] as i8,
-        );
-        if !price.is_set() || !PRICE_EXPONENTS.contains(&price.exponent) {
+        )
+    }
+
+    /// The price, if it is set and its exponent in range.
+    pub fn checked(self) -> Result<Self, ProgramError> {
+        if !self.is_set() || !PRICE_EXPONENTS.contains(&self.exponent) {
             return Err(ProgramError::InvalidArgument);
         }
-        Ok(price)
+        Ok(self)
     }
 
     pub fn to_bytes(&self) -> [u8; PRICE_BYTES] {

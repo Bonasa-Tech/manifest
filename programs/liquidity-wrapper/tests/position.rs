@@ -2208,10 +2208,18 @@ async fn the_first_cancel_records_the_closing_price() {
         &indices[1..2],
     );
     send(&mut f.ctx, &[cancel], &[]).await.unwrap();
+    // Once recorded, the price sent is ignored, and may be left zero.
+    let cancel = cancel_orders_instruction(&owner, &o.position, &f.market, e9(0), &indices[2..3]);
+    send(&mut f.ctx, &[cancel], &[]).await.unwrap();
     let close = f.close_ix(&o, e9(48_000_000_000)).await;
     send(&mut f.ctx, &[close], &[]).await.unwrap();
     let p = load(&mut f.ctx, &o.position).await.0;
     assert!(p.closed_at > 0);
+    assert_eq!(p.closed_with.price, e9(51_000_000_000));
+    // So may a sweep's after the close.
+    let sweep = f.close_ix(&o, e9(0)).await;
+    send(&mut f.ctx, &[sweep], &[]).await.unwrap();
+    let p = load(&mut f.ctx, &o.position).await.0;
     assert_eq!(p.closed_with.price, e9(51_000_000_000));
 }
 
@@ -2275,7 +2283,9 @@ async fn a_full_placement_into_a_reclaimed_seat_fits_the_growth_limit() {
     assert!(!has_seat(&mut f, &o.trader).await);
 
     let sequence = nearest_first(&bands);
-    f.place(&o, &sequence[..MAX_ORDERS_PER_PLACE]).await.unwrap();
+    f.place(&o, &sequence[..MAX_ORDERS_PER_PLACE])
+        .await
+        .unwrap();
     assert!(has_seat(&mut f, &o.trader).await);
     assert_eq!(
         orders_of(&mut f, &o.trader).await.len(),

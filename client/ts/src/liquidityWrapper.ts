@@ -21,7 +21,7 @@ import { getVaultAddress } from './utils/market';
  */
 
 export const LIQUIDITY_WRAPPER_PROGRAM_ID = new PublicKey(
-  'C49XDn78cDqgo9fhjXUuLJB1N5pDxVyCPWYHUe2FBjHo',
+  'LmNFSyRwGNzN8VxzoUXkFr8zr6qDjDJQjGqz9krEEFT',
 );
 
 /** POSITION_DISCRIMINANT in state.rs: the bytes "mfxposn0" as a u64. */
