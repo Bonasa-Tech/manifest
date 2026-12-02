@@ -35,8 +35,13 @@ export const LADDER_VERSION = 2;
 export const MAX_TOTAL_ORDERS = 1024;
 /** Most bytes an encoded ladder may take. */
 export const MAX_LADDER_BYTES = 1024;
-/** Most orders one PlaceOrders instruction may place. */
-export const MAX_ORDERS_PER_PLACE = 85;
+/**
+ * Most orders one PlaceOrders instruction may place. Mirrors the program's
+ * MAX_ORDERS_PER_PLACE: MAX_PERMITTED_DATA_INCREASE (10240) / MARKET_BLOCK_SIZE
+ * (80) less 5 spare blocks and 2 for a seat claim. The program splits them
+ * into Manifest batches of up to 85; fewer may be needed to fit compute.
+ */
+export const MAX_ORDERS_PER_PLACE = 121;
 const LADDER_HEADER_BYTES = 4;
 const BAND_BYTES = 26;
 const PRICE_BYTES = 5;

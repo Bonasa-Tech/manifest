@@ -228,10 +228,10 @@ describe('Liquidity wrapper client', () => {
 
     const indices = (count: number): number[] =>
       Array.from({ length: count }, (_, i) => i);
-    createPlaceOrdersInstruction(tradingAccounts, indices(85));
-    assert.equal(MAX_ORDERS_PER_PLACE, 85);
+    createPlaceOrdersInstruction(tradingAccounts, indices(121));
+    assert.equal(MAX_ORDERS_PER_PLACE, 121);
     assert.throws(() =>
-      createPlaceOrdersInstruction(tradingAccounts, indices(86)),
+      createPlaceOrdersInstruction(tradingAccounts, indices(122)),
     );
     assert.throws(() => createPlaceOrdersInstruction(tradingAccounts, []));
   });

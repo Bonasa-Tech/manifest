@@ -132,6 +132,8 @@ enum Base {
     Hooked,
     /// Token-2022 whose accounts start frozen.
     FrozenByDefault,
+    /// Token-2022 with a close authority.
+    Closable,
     /// Token-2022, non-transferable.
     NonTransferable,
 }
@@ -253,6 +255,17 @@ async fn create_mint(
                     program,
                     m,
                     &AccountState::Frozen,
+                )
+                .unwrap(),
+            ],
+        ),
+        Base::Closable => (
+            vec![ExtensionType::MintCloseAuthority],
+            vec![
+                spl_token_2022::instruction::initialize_mint_close_authority(
+                    program,
+                    m,
+                    Some(&payer),
                 )
                 .unwrap(),
             ],
@@ -967,7 +980,7 @@ async fn compute_units_per_batch() {
         (10, 3000, 150, 200, 1_000_000),
     ]);
     let mut rest = &sequence[..];
-    for n in [1usize, 10, 20, 30, 40, 50] {
+    for n in [1usize, 10, 20, 30, 40] {
         let (batch, later) = rest.split_at(n);
         rest = later;
         let ix = place_orders_instruction(&o.accounts, batch);
@@ -978,11 +991,9 @@ async fn compute_units_per_batch() {
     // A full instruction's worth.
     let batch = &rest[..MAX_ORDERS_PER_PLACE];
     let ix = place_orders_instruction(&o.accounts, batch);
-    println!(
-        "CU place {}: {}",
-        batch.len(),
-        measure(&mut f.ctx, &[ix]).await
-    );
+    let units = measure(&mut f.ctx, &[ix]).await;
+    println!("CU place {}: {units}", batch.len());
+    assert!(units < 1_400_000);
     let resting = orders_of(&mut f, &o.trader).await.len();
     let close = f.close_ix(&o, PRICE_E9).await;
     let units = measure(&mut f.ctx, &[close]).await;
@@ -2251,6 +2262,29 @@ async fn a_seat_reclaimed_before_placing_is_claimed_again() {
 }
 
 #[tokio::test]
+async fn a_full_placement_into_a_reclaimed_seat_fits_the_growth_limit() {
+    // The seat claim's two blocks, one per order and Manifest's five spare:
+    // the whole 10 KiB one instruction may grow the market by.
+    let bands = [
+        (-3000, -10, 150, 50, 1_000_000),
+        (10, 3000, 150, 200, 1_000_000),
+    ];
+    let mut f = setup().await;
+    let o = f.open(&bands).await;
+    defrag(&mut f).await;
+    assert!(!has_seat(&mut f, &o.trader).await);
+
+    let sequence = nearest_first(&bands);
+    f.place(&o, &sequence[..MAX_ORDERS_PER_PLACE]).await.unwrap();
+    assert!(has_seat(&mut f, &o.trader).await);
+    assert_eq!(
+        orders_of(&mut f, &o.trader).await.len(),
+        MAX_ORDERS_PER_PLACE
+    );
+    assert_trader_paid_nothing(&mut f, &o).await;
+}
+
+#[tokio::test]
 async fn a_position_whose_seat_was_reclaimed_still_closes() {
     let mut f = setup().await;
     let o = f.open(BANDS).await;
@@ -2277,6 +2311,7 @@ async fn mints_the_position_cannot_trade_are_refused() {
         Base::TransferFee,
         Base::Hooked,
         Base::FrozenByDefault,
+        Base::Closable,
         Base::NonTransferable,
     ] {
         let mut f = setup_with(base).await;

@@ -23,15 +23,17 @@ use pinocchio::{
     ProgramResult,
 };
 use solana_program::{
+    entrypoint::MAX_PERMITTED_DATA_INCREASE,
     instruction::{AccountMeta, Instruction},
-    program::get_return_data,
+    program::{get_return_data, MAX_RETURN_DATA},
     pubkey::Pubkey,
 };
 use solana_sdk_ids::system_program;
 use solana_system_interface::instruction as system_instruction;
 use spl_token_2022::{
     extension::{
-        default_account_state::DefaultAccountState, non_transferable::NonTransferable,
+        default_account_state::DefaultAccountState, mint_close_authority::MintCloseAuthority,
+        non_transferable::NonTransferable,
         transfer_fee::TransferFeeConfig, transfer_hook::TransferHook, BaseStateWithExtensions,
         StateWithExtensions,
     },
@@ -48,12 +50,19 @@ use crate::{
     },
 };
 
-/// Orders one PlaceOrders may lay: what one Manifest batch update can report
-/// back, as its return data (4 bytes + 12 per order) is capped at 1 KiB. The
-/// owner also grows the market by one 80-byte block per order plus Manifest's
-/// reserve of five in one resize, well inside the 10 KiB an instruction may
-/// grow an account by. A transaction can carry several PlaceOrders.
-pub const MAX_ORDERS_PER_PLACE: usize = 85;
+/// Orders one Manifest batch update carries: all its return data (4 bytes +
+/// 12 per order) can report back, as that is capped at 1 KiB per call.
+/// PlaceOrders fills a batch before it spills into the next, so up to this
+/// many orders cost one batch and one fee.
+pub const MAX_ORDERS_PER_BATCH: usize = (MAX_RETURN_DATA - 4) / 12;
+
+/// Orders one PlaceOrders may lay: the market grows by one 80-byte block per
+/// order plus Manifest's reserve of five in one resize, and a seat claim by
+/// two more, all within the 10 KiB an instruction may grow an account by.
+/// The client picks how many to send, up to this, to fit its compute budget;
+/// a transaction can carry several PlaceOrders.
+pub const MAX_ORDERS_PER_PLACE: usize =
+    MAX_PERMITTED_DATA_INCREASE / MARKET_BLOCK_SIZE - 5 - 2;
 
 /// Below this many tenths of a basis point a reverse order is ReverseTight,
 /// whose spread counts in 1e-8 instead of 1e-5 (and so tops out at 6.5535
@@ -500,6 +509,9 @@ struct Trading<'a> {
 /// - A transfer hook with a program set: its extra accounts are not passed.
 /// - Accounts that start frozen: the trader's would take no deposit.
 /// - Non-transferable tokens.
+/// - A close authority: once the supply is gone (a permanent delegate can
+///   burn every holder's), the mint can be closed and initialised afresh at
+///   the same address with any of the above.
 ///
 /// Pausable and PermanentDelegate mints pass: the tokenised stocks this is
 /// for carry both. Their authority can then pause transfers, which stops
@@ -509,7 +521,8 @@ struct Trading<'a> {
 /// Tokenised stocks carry a transfer hook extension without a program and a
 /// default account state of initialized, and pass. Their authorities could
 /// set either later, which would stop deposits at the token program; no
-/// extension can be added to a mint after it is initialised.
+/// extension can be added to a mint after it is initialised, and they carry
+/// no close authority to start over with.
 fn check_mint(mint: &AccountView) -> ProgramResult {
     if mint.owner_pubkey() != spl_token_2022::id() {
         return Ok(());
@@ -522,8 +535,12 @@ fn check_mint(mint: &AccountView) -> ProgramResult {
     let frozen = mint
         .get_extension::<DefaultAccountState>()
         .is_ok_and(|default| default.state == AccountState::Frozen as u8);
+    let closable = mint
+        .get_extension::<MintCloseAuthority>()
+        .is_ok_and(|close| Option::<Pubkey>::from(close.close_authority).is_some());
     if hooked
         || frozen
+        || closable
         || mint.get_extension::<TransferFeeConfig>().is_ok()
         || mint.get_extension::<NonTransferable>().is_ok()
     {
@@ -836,73 +853,81 @@ pub(crate) fn process_place_orders(
     }
 
     // Room for every order plus the five spare blocks Manifest tops its
-    // reserve up to after a batch, so the batch itself never grows the market.
+    // reserve up to after a batch, so no batch itself grows the market.
     expand_market(owner, market, system_program, orders.len() as u32 + 5)?;
-    // Manifest charges a batch with reverse orders a flat fee from its payer.
-    // Taking someone's reverse order needs no block beyond these: an order
-    // that leaves a maker partly filled is used up itself and fails the
+    // Nearest first within and across batches, so an order that trades on
+    // the way in flips to where no later one reaches.
+    orders.sort_by_key(|o| o.distance_e8);
+    // Manifest charges each batch with reverse orders a flat fee from its
+    // payer. Taking someone's reverse order needs no block beyond these: an
+    // order that leaves a maker partly filled is used up itself and fails the
     // resting check, and a maker it empties flips into the block it frees.
+    let batches = orders.chunks(MAX_ORDERS_PER_BATCH);
     invoke(
-        &system_instruction::transfer(owner.pubkey(), trader.pubkey(), ADVANCED_ORDER_FEE_LAMPORTS),
+        &system_instruction::transfer(
+            owner.pubkey(),
+            trader.pubkey(),
+            ADVANCED_ORDER_FEE_LAMPORTS * batches.len() as u64,
+        ),
         &[owner, trader],
     )?;
-    // Nearest first within the batch too, so an order that trades on the
-    // way in flips to where no later one of the batch reaches.
-    orders.sort_by_key(|o| o.distance_e8);
-    let params: Vec<PlaceOrderParams> = orders
-        .iter()
-        .map(|o| {
-            let (order_type, spread) = if o.spread_e1 < REVERSE_TIGHT_BELOW_E1 {
-                (OrderType::ReverseTight, o.spread_e1 as u32 * 1000)
-            } else {
-                (OrderType::Reverse, o.spread_e1 as u32)
-            };
-            // Reverse orders carry their spread where others carry an expiry.
-            PlaceOrderParams::new(
-                o.base_atoms,
-                o.price_mantissa,
-                o.price_exponent,
-                o.is_bid,
-                order_type,
-                spread,
-            )
-        })
-        .collect();
     let (base, quote) = (&ctx.base, &ctx.quote);
-    let instruction = batch_update_instruction(
-        market.pubkey(),
-        trader.pubkey(),
-        None,
-        vec![],
-        params,
-        Some(*base.mint.pubkey()),
-        Some(*base.token_program.pubkey()),
-        Some(*quote.mint.pubkey()),
-        Some(*quote.token_program.pubkey()),
-    );
     let trader_seeds = ctx.open.trader_seeds();
-    // Manifest's order per side: mint, global, global vault, market vault,
-    // token program.
-    invoke_signed(
-        &instruction,
-        &[
-            trader,
-            market,
-            system_program,
-            base.mint,
-            base_global,
-            base_global_vault,
-            base.vault,
-            base.token_program,
-            quote.mint,
-            quote_global,
-            quote_global_vault,
-            quote.vault,
-            quote.token_program,
-        ],
-        &[&trader_seeds],
-    )?;
-    check_resting(market, trader, &orders)
+    for batch in batches {
+        let params: Vec<PlaceOrderParams> = batch
+            .iter()
+            .map(|o| {
+                let (order_type, spread) = if o.spread_e1 < REVERSE_TIGHT_BELOW_E1 {
+                    (OrderType::ReverseTight, o.spread_e1 as u32 * 1000)
+                } else {
+                    (OrderType::Reverse, o.spread_e1 as u32)
+                };
+                // Reverse orders carry their spread where others carry an expiry.
+                PlaceOrderParams::new(
+                    o.base_atoms,
+                    o.price_mantissa,
+                    o.price_exponent,
+                    o.is_bid,
+                    order_type,
+                    spread,
+                )
+            })
+            .collect();
+        let instruction = batch_update_instruction(
+            market.pubkey(),
+            trader.pubkey(),
+            None,
+            vec![],
+            params,
+            Some(*base.mint.pubkey()),
+            Some(*base.token_program.pubkey()),
+            Some(*quote.mint.pubkey()),
+            Some(*quote.token_program.pubkey()),
+        );
+        // Manifest's order per side: mint, global, global vault, market
+        // vault, token program.
+        invoke_signed(
+            &instruction,
+            &[
+                trader,
+                market,
+                system_program,
+                base.mint,
+                base_global,
+                base_global_vault,
+                base.vault,
+                base.token_program,
+                quote.mint,
+                quote_global,
+                quote_global_vault,
+                quote.vault,
+                quote.token_program,
+            ],
+            &[&trader_seeds],
+        )?;
+        check_resting(market, trader, batch)?;
+    }
+    Ok(())
 }
 
 /// Every order of the batch rests with at least MIN_RESTING_PERCENT of its
