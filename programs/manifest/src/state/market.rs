@@ -732,7 +732,7 @@ impl<Fixed: DerefOrBorrow<MarketFixed>, Dynamic: DerefOrBorrow<[u8]>>
         )
     }
 
-    /// Estimate the base atoms filled against the book for the given quote-atom limit.
+    /// How many base atoms you get when you trade in limit_quote_atoms.
     #[cfg(not(feature = "certora"))]
     pub fn impact_base_atoms_with_slot(
         &self,

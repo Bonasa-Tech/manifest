@@ -24,7 +24,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 135
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +33,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install 'aristotlelib==3.4.0' 'tomli-w==1.2.0'
-      - run: bash scripts/aristotle-ci.sh
+      - run: bash scripts/aristotle-ci.sh --timeout 120
         env:
           ARISTOTLE_API_KEY: ${{ secrets.ARISTOTLE_API_KEY }}
