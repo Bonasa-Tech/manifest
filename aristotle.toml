@@ -1,0 +1,1089 @@
+# Manifest V2 report, section 3. Each companion claim has its own verdict.
+# Statements describe the assessed behavior, including when current Rust has changed.
+
+# R01 — Insert a fresh order (Representation.insert)
+[requested_properties.r01_representation_insert]
+kind = "natural_language"
+property = '''
+A complete ordered and balanced tree, fresh index and full payload yield the exact inserted
+contents, returned root and cache, with unrelated storage preserved. Insert an order and
+preserve the complete tree.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The fresh block, tree and frame have disjoint storage
+- The stored root identifies this tree
+- The stored maximum identifies its greatest node
+- The initial tree satisfies red-black balancing
+- Prices are ordered according to the side of the book
+- All existing orders belong to that same side
+- Insertion returns the updated tree and account bytes
+- The updated tree is represented; the frame is intact
+- The abstract insertion gives exactly this tree
+- The resulting tree satisfies red-black balancing
+- The resulting tree retains the price ordering
+- Only the fresh index gains the complete new value
+'''
+
+# R02 — Remove an indexed order (Representation.remove)
+[requested_properties.r02_representation_remove]
+kind = "natural_language"
+property = '''
+The selected current node and deletion conditions yield the exact remaining tree, retained
+indexed values and preserved surrounding account data. Remove an indexed order and preserve the
+remainder.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The complete tree and frame occupy disjoint storage
+- The stored root identifies this tree
+- The maximum cache satisfies its validity condition
+- The initial tree satisfies red-black balancing
+- The selected index identifies the current full node
+- Removal returns the updated root, bytes and cache
+- The removed block is separate; the frame is intact
+- The resulting tree satisfies red-black balancing
+- Exactly the selected indexed value has been removed
+- The detached node retains its complete payload
+- The resulting maximum cache remains valid
+- If the initial cache was populated,
+- the resulting cache gives the exact maximum
+'''
+
+# R03 — Arithmetic bounds for admitted bids (Market.bidAdmission)
+[requested_properties.r03_market_bid_admission]
+kind = "natural_language"
+property = '''
+Successful rest_remaining admission on the bid side, for a supported order type, establishes a
+price product below 2^128 and a rounded quote amount below 2^64. Global bids satisfy the same
+bounds. Successful bid admission by rest_remaining establishes the price-product and rounded-
+quote bounds. The order type is supported and the supplied side is bid. These bounds include
+global bids; global status does not exempt the admission arithmetic.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The order type is supported
+- The order is a bid
+- The actual admission call returns normally
+- Admission returned the stated successful order
+- The price-times-base product fits 128 bits
+- The rounded quote amount fits 64 bits
+'''
+
+# R04 — Successful global admission (Market.globalBidAdmission)
+[requested_properties.r04_market_global_bid_admission]
+kind = "natural_language"
+property = '''
+A successful global rest_remaining call contains a successful try_to_add_to_global call on the
+selected global account and retains its returned admission state. For bids, the preceding
+arithmetic bounds also apply. A successful global rest_remaining call includes a successful
+try_to_add_to_global call on the selected global account. The returned admission state is
+retained. The bid arithmetic result applies separately when the order is a bid.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The order type selects global funding
+- The global account bundle is selected
+- The remaining-order call succeeds
+- The global admission call succeeds on that order
+'''
+
+# R05 — Cancellation quote conversion (Cancellation.quoteAmount)
+[requested_properties.r05_cancellation_quote_amount]
+kind = "natural_language"
+property = '''
+For any stored bid in the represented market, the cancellation refund calculation returns its
+exact ceiling quote amount. The invariant includes global bids. This result covers the
+conversion; authorization and complete cancellation effects have separate conditions. The refund
+calculation within cancel_order_by_index returns the exact ceiling quote amount for any stored
+bid in the represented market. The bid invariant covers global bids. This result concerns the
+conversion; authorization and the complete cancellation effects have their own statements.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The initial market satisfies the bid invariant
+- The complete bid value is stored at this index
+- The cancellation amount calculation returns
+- normally
+- The amount equals the ceiling quote reservation
+'''
+
+# R06 — Local deposit (Local.deposit)
+[requested_properties.r06_local_deposit]
+kind = "natural_language"
+property = '''
+With valid current accounts and the specified successful transfer and event responses, credit
+the observed net receipt and preserve token backing with the original donation. Credit the net
+deposit and preserve token backing.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- Required diagnostic operations return normally
+- The accounts and token route pass the context checks
+- The selected seat is current in the full market
+- Initial vault holdings back all claims and donations
+- The transfer has the stated amount, fee and accounts
+- The initial selected vault balance matches its bytes
+- The resulting vault data remains readable
+- The specified deposit transfer returns success
+- The transfer retains the specified market data
+- The deposit event has its specified success response
+- The instruction succeeds with the updated state
+- The seat, bytes and selected backing are updated
+- The final state contains the updated market account
+- The final vault retains the observed transfer
+- result
+- The trader account retains the transfer result
+- Both assets remain backed with the original
+- donation
+- The vault receives the amount after the transfer
+- fee
+- The trader pays the full requested amount
+- At every other seat index,
+- the complete stored value remains unchanged
+'''
+
+# R07 — Local withdrawal (Local.withdraw)
+[requested_properties.r07_local_withdraw]
+kind = "natural_language"
+property = '''
+For a valid selected seat, funded amount and specified successful transfer and event responses,
+obtain the exact claim debit, vault debit and recipient net receipt, preserving foreign seats.
+Pay a funded withdrawal and preserve token backing.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- Required diagnostic operations return normally
+- The accounts and token route pass the context checks
+- The selected seat is current in the full market
+- The selected withdrawable balance covers the amount
+- Initial vault holdings back all claims and donations
+- The payout has the stated amount, fee and accounts
+- The initial selected vault balance matches its bytes
+- The specified withdrawal transfer returns success
+- The transfer retains the specified market data
+- The withdrawal event has its stated success response
+- The instruction succeeds with the updated state
+- The seat debit, account bytes and backing are
+- updated
+- The final state contains the updated market account
+- The final vault retains the observed transfer
+- result
+- The trader account retains the transfer result
+- Both assets remain backed with the original
+- donation
+- The vault pays exactly the requested amount
+- The trader receives the amount after the transfer
+- fee
+- At every other seat index,
+- the complete stored value remains unchanged
+'''
+
+# R08 — Shared global funding cycle (Global.funding)
+[requested_properties.r08_global_funding]
+kind = "natural_language"
+property = '''
+A current deposit, observed credit and finite funded charges satisfy recovered plus charged
+equals initial plus received. Final backing is conditional on the specified physical vault
+debit. Account for shared funding, charges and recovery.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The complete global account and frame are represented
+- The trader exists at the selected index
+- The linked deposit contains the selected full value
+- Vault backing includes donations; no transfer is due
+- The vault receives exactly the credited amount
+- The funded deposit covers all charges in the sequence
+- Credit, successive debits and recovery return success
+- The final global account and frame are represented
+- Recovered plus charged equals initial plus credited
+- Only the selected deposit value is replaced
+- The selected deposit has no remaining token claim
+- If the vault paid the charges and recovered
+- remainder,
+- the final deposits retain full token backing
+'''
+
+# R09 — Full global deposit withdrawal (Global.withdraw)
+[requested_properties.r09_global_withdraw]
+kind = "natural_language"
+property = '''
+Authorized global accounts, the specified successful request and full observed vault debit yield
+a zero selected deposit and preserved custody, independently of resting-order notional.
+Recipient effects remain supplied by the token response. Withdraw the complete selected global
+deposit.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The complete global account and frame are represented
+- The trader exists at the selected index
+- The linked deposit contains the selected full value
+- The signing payer is the selected trader
+- The amount equals the entire selected deposit
+- The global account contains the available input bytes
+- Those bytes encode the complete represented account
+- The token vault has the specified owner bytes
+- Global data and token-owner data are distinct
+- The selected token program is accepted for this vault
+- The exact authorized token request returns success
+- The transfer retains the specified global data
+- The next supplied event response is this record
+- The response uses the event-output channel
+- The event identifies this account, trader and amount
+- The event response indicates normal completion
+- The initial state contains the observed vault bytes
+- The transfer result contains the observed vault bytes
+- The global account and token vault are distinct
+- The initial vault bytes include the balance field
+- The final vault bytes include the balance field
+- Initial backing includes pending and donated
+- amounts
+- The observed vault debit equals the withdrawal
+- amount
+- Account validation succeeds for these concrete
+- inputs
+- Validation produces the context used by the
+- transfer
+- The instruction bytes encode this withdrawal
+- amount
+- The full withdrawal instruction returns
+- success
+- The returned bytes encode the updated deposit
+- tree
+- The account byte length is unchanged
+- The updated account and its frame are
+- represented
+- Only the selected deposit is debited
+- The number of deposit records is unchanged
+- Total deposit claims fall by exactly the
+- amount paid
+- Final backing includes remaining claims and
+- donation
+- The final state retains the observed vault
+- bytes
+- The final state records the specified vault
+- debit
+- The selected deposit has zero remaining
+- balance
+- Reading the updated deposit returns zero
+- successfully
+'''
+
+# R10 — Batch settlement (Settlement.batch)
+[requested_properties.r10_settlement_batch]
+kind = "natural_language"
+property = '''
+The specified decoding, account, batch-execution and response conditions construct the actual
+dispatcher outcome and final market. With the stated vault observations, backing accounts for
+pending transfers; when none remain, the final market and unchanged donation are fully backed.
+No transaction rollback is inferred. Account for the actual batch outcome and settlement.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The request uses the batch-update discriminator
+- The payload decodes to the specified batch parameters
+- Validation, cancellation and placement are ready
+- Vault identities match the supplied global bundles
+- The initial state has the observed vault holdings
+- The initial market and donations are fully backed
+- The dispatcher returns the actual batch outcome
+- The final market account has its stated contents
+- The final state contains the recorded vault
+- holdings
+- Backing accounts for all pending transfers
+- If no transfer remains pending,
+- the final market and unchanged donation are
+- backed
+'''
+
+# R11 — Nonrepeatable gas refunds (Refunds.once)
+[requested_properties.r11_refunds_once]
+kind = "natural_language"
+property = '''
+With a nonzero refund counter, sufficient global lamports, recipient capacity and the stated
+account identities, pay 5000 lamports per counted refund and clear the counter. Any number of
+repeated settlement calls then succeeds without changing the state. Pay counted gas refunds and
+prevent repeated payment.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The state contains the selected refund counter
+- At least one refund is due
+- The total refund fits in a 64-bit lamport amount
+- Read this global balance after resetting the counter
+- The global account can fund all refunds
+- The bundle names a refund recipient
+- After the debit, this recipient balance is read
+- The recipient can receive the refund without
+- overflow
+- The global balance and refund counter are distinct
+- The recipient balance and refund counter are
+- distinct
+- Settlement of the refund returns success
+- Credit 5,000 lamports per refund to the read
+- balance
+- The final state records the counter reset and
+- payment
+- The refund counter is zero in the resulting state
+- Any number of repeats succeeds without changing
+- state
+'''
+
+# R12 — Cancellation and withdrawal recovery (Recovery.sourceSequence)
+[requested_properties.r12_recovery_source_sequence]
+kind = "natural_language"
+property = '''
+With the stated authorization, account, funding and individual response conditions, construct at
+most one cancellation per initial owned local order plus two withdrawals. Recover the initial
+local claims and released reserves, preserve foreign orders and return one reusable block per
+cancellation. Construct cancellations and payouts for local funds.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- Required local-ledger diagnostics return normally
+- Required batch diagnostics return normally
+- The selected trader has this initial complete seat
+- Accounts, orders and the selected trader are ready
+- The initial market and donations are fully backed
+- Required clock and event responses cover the sequence
+- Each completed prefix has ready payout responses
+- The cancellations reach the final checkpoint
+- Both remaining token claims are successfully paid
+- out
+- The actual instruction sequence reaches this state
+- There is at most one call per local order, plus two
+- Funds equal the initial claim plus released
+- reserves
+- The books retain exactly the unselected orders
+- All selected owned local orders have been cancelled
+- The selected seat has its emptied full value
+- The selected seat has zero withdrawable base
+- balance
+- The selected seat has zero withdrawable quote
+- balance
+- All stored trader keys are preserved
+- At every other seat index,
+- the complete stored value remains unchanged
+- Base claims fall by the exact recovered base amount
+- Quote claims fall by the exact recovered quote
+- amount
+- One reusable block is returned per cancellation
+- call
+- The returned blocks precede the original free
+- list
+'''
+
+# R13 — Valid cancellation hint (Authorization.validHint)
+[requested_properties.r13_authorization_valid_hint]
+kind = "natural_language"
+property = '''
+A current aligned order tag with the matching owner and sequence makes hinted cancellation
+produce the same complete result as indexed cancellation. Accept the hint for the current owner
+and sequence.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The cancellation request supplies this index hint
+- The index is aligned to an 80-byte block
+- The full order node is stored at the hinted index
+- The payload tag identifies a resting order
+- The selected trader owns this order
+- The requested sequence identifies this order
+- Hinted cancellation has the indexed-call outcome
+'''
+
+# R14 — Reject a wrong cancellation owner (Authorization.wrongTrader)
+[requested_properties.r14_authorization_wrong_trader]
+kind = "natural_language"
+property = '''
+A current aligned order and a different selected trader take the exact wrong-trader diagnostic
+and error branch, under the specified diagnostic response. Reject a cancellation hint for
+another trader.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The cancellation request supplies this index hint
+- The index is aligned to an 80-byte block
+- The full order node is stored at the hinted index
+- The payload tag identifies a resting order
+- The selected trader does not own this order
+- Execution takes the exact wrong-trader rejection path
+'''
+
+# R15 — Reject a wrong cancellation sequence (Authorization.wrongSequence)
+[requested_properties.r15_authorization_wrong_sequence]
+kind = "natural_language"
+property = '''
+A current aligned order and correct trader with a different sequence take the exact wrong-
+sequence diagnostic and error branch, under the specified diagnostic response. Reject a
+cancellation hint for another sequence.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The cancellation request supplies this index hint
+- The index is aligned to an 80-byte block
+- The full order node is stored at the hinted index
+- The payload tag identifies a resting order
+- The selected trader owns this order
+- The requested sequence differs from the stored one
+- Execution takes the wrong-sequence rejection path
+'''
+
+# R16 — Matching identity and complete state (Matching.identity)
+[requested_properties.r16_matching_identity]
+kind = "natural_language"
+property = '''
+A current forest, selected taker, slot and account readiness give the actual finite matching
+history, unchanged seat keys and complete preserved values outside the touched set. Preserve
+account identities across actual matching.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The initial market and its full frame are represented
+- The order type is one of the supported encodings
+- The taker has a current seat in the market
+- The clock response supplies the stated current slot
+- The requested order is allowed at that slot
+- The supplied global-account conditions hold
+- The actual placement call returns the stated outcome
+- The recorded actions describe the completed execution
+- The outcome satisfies the full matching contract
+- The returned market and its frame are represented
+- Only the taker and recorded counterparties can change
+'''
+
+# R17 — Positive-fill policy gates (Matching.orderPolicies)
+[requested_properties.r17_matching_order_policies]
+kind = "natural_language"
+property = '''
+For an already successful actual matching report, positive fills satisfy the stated price,
+quantity, expiration and order-policy gates; reported base and quote totals equal the fill sums.
+Relate successful fills to totals and policy gates.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The initial market and its full frame are represented
+- The taker has a current seat in the market
+- The matching inputs and supplied operations are ready
+- The actual execution satisfies the matching contract
+- The placement outcome is a successful order result
+- Reported base volume equals the sum of actual fills
+- Reported quote volume equals the priced sum of
+- fills
+- For every fill in this execution,
+- whose base quantity is positive,
+- the price, expiration and order-policy gates hold
+'''
+
+# R18 — Reverse-order placement and funded sizing (Reverse.placement)
+[requested_properties.r18_reverse_placement]
+kind = "natural_language"
+property = '''
+A represented market, supported non-global maker, present seat, safe comparison prices, storage
+and funding establish the complete reverse helper result. Capped fresh and coalesced quantities
+satisfy the derived integer bounds and exact funded debits. A reverse-price error preserves the
+market; a returned price gives the stated placement effects. The Rust function
+place_reverse_order_after_fill completes under the represented market, supported non-global
+maker type, present seat, safe comparison prices, free block and available funding. The helper
+calculates a capped amount and derives its integer bounds. A reversed-price error leaves the
+market unchanged; a price value yields the stated placement effects.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The market and reverse-price invariants hold
+- The maker uses a supported order type
+- The maker order is not global
+- The maker seat is present at the stored index
+- Stored comparison prices satisfy the lookup bounds
+- A free block is available
+- The maker balance covers the received funding
+- The complete reverse placement succeeds
+- The final market has the stated exact effects
+'''
+
+# R18 — Reverse-order placement and funded sizing (Reverse.freshSizing)
+[requested_properties.r18_reverse_fresh_sizing]
+kind = "natural_language"
+property = '''
+The capped reverse-bid sizing used by place_reverse_order_after_fill fits a 64-bit quantity and
+a 128-bit price product. Its ceiling reservation fits 64 bits and is covered by the received
+quote atoms. The received amount is a 64-bit amount; no bound on the uncapped inverse quantity
+is assumed.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The received quote amount fits 64 bits
+- The capped base quantity fits 64 bits
+- The resulting price product fits 128 bits
+- The ceiling reservation fits 64 bits
+- The received quote covers the reservation
+'''
+
+# R18 — Reverse-order placement and funded sizing (Reverse.coalescing)
+[requested_properties.r18_reverse_coalescing]
+kind = "natural_language"
+property = '''
+The coalescing calculation used by get_reverse_bid_coalesce_amounts caps the requested addition
+against quantity, price and funding limits. The stored quantity and its reservation are
+initially bounded. The theorem derives the bounds of the resulting order and the exact funded
+incremental debit, even when the uncapped sum would be too large.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The stored base quantity fits 64 bits
+- The stored quote reservation fits 64 bits
+- The cap never exceeds the requested addition
+- The complete resulting base quantity fits 64 bits
+- The complete resulting price product fits 128 bits
+- The complete resulting reservation fits 64 bits
+- The received quote covers the incremental debit
+- The old reservation plus debit is the new reservation
+'''
+
+# R18 — Reverse-order placement and funded sizing (Reverse.askSizing)
+[requested_properties.r18_reverse_ask_sizing]
+kind = "natural_language"
+property = '''
+The reverse-ask cap limits the added base atoms to the requested amount and the remaining 64-bit
+capacity. The unused request plus the stored addition equals the request. The stored quantity is
+initially in range.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The stored base quantity fits 64 bits
+- The cap never exceeds the requested addition
+- The complete resulting base quantity fits 64 bits
+- The unused request and stored addition account exactly
+'''
+
+# R18 — Reverse-order placement and funded sizing (Regressions.freshReverse)
+[requested_properties.r18_regressions_fresh_reverse]
+kind = "natural_language"
+property = '''
+This history checks the upstream fresh reverse-order correction. A funded represented empty book
+admits the large maker ask and permits the complete fill. The earlier placement returns the
+documented range error. The capped placement succeeds, creates the bounded reverse bid and
+preserves the represented market and exact balances. The initial market and the individual
+diagnostic responses are hypotheses.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The initial market satisfies the bid invariant
+- The initial bid book is empty
+- The initial ask book is empty
+- The free list supplies the admission block
+- The maker seat is present
+- The taker seat is present
+- The maker and taker seats are distinct
+- The maker can fund the large base ask
+- The maker can receive the 39-quote-atom fill
+- The taker can fund the 39-quote-atom fill
+- The taker can receive the large base fill
+- The individual diagnostic calls return normally
+- The funded maker ask is admitted
+- The earlier full placement returns the recorded
+- error
+- The capped full placement succeeds
+- The final market satisfies the bid invariant
+- The new reverse bid uses the maximum 64-bit
+- quantity
+- The reverse placement has its exact funded
+- effects
+- The final order and balances have the stated
+- values
+'''
+
+# R18 — Reverse-order placement and funded sizing (Regressions.reverseCoalescing)
+[requested_properties.r18_regressions_reverse_coalescing]
+kind = "natural_language"
+property = '''
+This history checks the upstream reverse-coalescing correction. Starting from a funded
+represented empty book, the first admitted ask and fill create the reverse bid used by the
+second cycle. The second admission, actual adjacent lookup and fill reach the documented
+coalescing case. The corrected calculation caps the addition and preserves the exact final
+market and balances. These are fixed upstream regressions; the theorem assumes the stated
+initial market and diagnostic responses.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The initial market satisfies the bid invariant
+- The initial bid book is empty
+- The initial ask book is empty
+- Two free blocks are available for the history
+- The maker seat is present
+- The taker seat is present
+- The maker and taker seats are distinct
+- The initial balances fund the complete two-cycle case
+- The individual diagnostic calls return normally
+- The first admission and fill create the reverse bid
+- The second admission and fill establish the cap
+- case
+'''
+
+# R19 — Local quotation and matching agreement (Quotation.localBook)
+[requested_properties.r19_quotation_local_book]
+kind = "natural_language"
+property = '''
+For a represented book without global entries and a supplied slot, the estimator returns the
+finite calculated result, including its computed arithmetic errors, and preserves the native
+state. Under the companion history conditions, quotation agrees with the actual local fills. The
+Rust method impact_base_atoms_with_slot returns the finite quote-estimator result for the
+represented local book. The entry predicate excludes global orders. Arithmetic errors remain
+part of the computed result. The current slot is supplied explicitly and the native state is
+unchanged.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The bytes represent the stated market and frame
+- The selected entries satisfy the local quotation rules
+- The complete estimator returns the finite book result
+'''
+
+# R19 — Local quotation and matching agreement (Quotation.localMatching)
+[requested_properties.r19_quotation_local_matching]
+kind = "natural_language"
+property = '''
+The quote estimator agrees with a terminal matching history on the local book. The hypotheses
+relate the same initial book, slot and selected base amount, preserve bid backing, require a
+present taker and exclude global entries. The conclusion gives both the estimator return and the
+exact accounting relation to the fills.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The actual matching run has this terminal history
+- The initial market satisfies the bid invariant
+- The taker seat is present
+- The opposing entries are local orders
+- Quotation observes the matching slot
+- The quote calculation returns this finite plan
+- The selected base amount equals the plan sum
+- The estimator returns the selected base amount
+- Matching retains the exact quotation accounting
+'''
+
+# R19 — Local quotation and matching agreement (Regressions.dustQuotation)
+[requested_properties.r19_regressions_dust_quotation]
+kind = "natural_language"
+property = '''
+This history checks the upstream dust-quotation correction. A funded represented empty book
+admits the 1000-base-atom ask used by the witness. The earlier estimator returns its documented
+conversion error; the corrected estimator returns the stated base amount. This is a quotation
+result, not a theorem about an entire swap or market initialization.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The initial market satisfies the bid invariant
+- The initial bid book is empty
+- The initial ask book is empty
+- The free list supplies the admission block
+- The maker seat is present
+- The maker has at least 1000 base atoms
+- The funded ask is admitted with the stated effects
+- The documented error and corrected quotation follow
+'''
+
+# R20 — Global quotation and matching agreement (Quotation.globalBook)
+[requested_properties.r20_quotation_global_book]
+kind = "natural_language"
+property = '''
+For the represented market, eligible selected global account, registered and funded owners,
+bounded base sum and specified Clock responses, the estimator returns the calculated base sum
+and trace. The companion comparison relates it to global matching with the same book, slot and
+rounding. The Rust method impact_base_atoms returns the base sum of the calculated quote plan,
+with its complete trace. The hypotheses cover the represented market and selected global
+account, mint eligibility, individual Clock responses, the base accumulator range, registered
+owners and the required global funding. The final state records the consumed observations.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The bytes represent the stated market and frame
+- The selected global account bundle is present
+- The global account represents the stated balances
+- The mint accounts match the recorded observations
+- The selected mint is eligible at the stated epoch
+- The next external observation is present
+- The observation is a Clock response
+- The response belongs to the actual Clock request
+- The response decodes to the stated Clock value
+- Each subsequent required mint observation is supplied
+- The quote calculation returns this finite fill plan
+- The accumulated base amount fits 64 bits
+- Each selected global owner is registered and funded
+- The complete estimator returns the stated amount
+- The returned base amount equals the fill-plan sum
+- The exact quotation trace explains the returned
+- amount
+'''
+
+# R20 — Global quotation and matching agreement (Quotation.globalMatching)
+[requested_properties.r20_quotation_global_matching]
+kind = "natural_language"
+property = '''
+The quote estimator agrees with a terminal matching history using global orders. The same book,
+slot and base selection are related to the plan. Global eligibility, grouped funding and
+quotation observations remain explicit hypotheses. The conclusion preserves the exact fill
+accounting and rounding direction.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The actual matching run has this terminal history
+- The initial market satisfies the bid invariant
+- The taker seat is present
+- The global eligibility and grouped funding rules hold
+- The actual quotation observations are supplied
+- The quote calculation returns this finite plan
+- The selected base amount equals the plan sum
+- The estimator returns the selected base amount
+- Matching retains the exact quotation accounting
+'''
+
+# R21 — Quote-input budget (Quotation.inputBudget)
+[requested_properties.r21_quotation_input_budget]
+kind = "natural_language"
+property = '''
+For an incoming bid with the exact quotation trace and its established matching relation, the
+quote atoms consumed by matching do not exceed the supplied input budget. For an incoming bid
+selected by the quote estimator, the quote atoms consumed by the related matching history do not
+exceed the input budget. The result uses the exact quotation trace and its established relation
+to matching.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- Matching and quotation have the stated accounting
+- The incoming order is a bid
+- The exact quotation trace selects the base amount
+- The matching quote charge is within the input budget
+'''
+
+# R22 — Quote-output target or liquidity exhaustion (Quotation.outputTarget)
+[requested_properties.r22_quotation_output_target]
+kind = "natural_language"
+property = '''
+For an incoming ask whose selected base amount has been filled, positive prices and the related
+quotation and matching histories imply that matching reaches the quote target or exhausts the
+available live base liquidity. For an incoming ask whose selected base amount has been filled,
+matching reaches the quote target or exhausts the available live base liquidity. Positive
+prices, the exact quotation trace and the related current matching history are required. This is
+not an unconditional guarantee of the requested quote output.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- Matching and quotation have the stated accounting
+- The finite history ends at this current market
+- The incoming order is an ask
+- The exact quotation trace selects the base amount
+- Each relevant order price is positive
+- Matching has filled the selected base amount
+- The quote target is reached or live liquidity is spent
+'''
+
+# R23 — Stop quotation when the target is reached (Quotation.reachedTarget)
+[requested_properties.r23_quotation_reached_target]
+kind = "natural_language"
+property = '''
+A complete fill whose quote charge meets or exceeds the remaining target returns the accumulated
+base amount without the unnecessary subtraction, provided that amount fits 64 bits. The
+companion case covers one base atom, two quote atoms and a remaining target of one. The
+accounting used by impact_base_atoms_with_slot completes a full fill once its quote charge meets
+or exceeds the remaining target. The accumulated base quantity must fit 64 bits. The returned
+amount is the sum of the preceding and matched base atoms.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The accumulated base quantity fits 64 bits
+- The quote charge meets or exceeds the target
+- The full fill returns the accumulated base amount
+'''
+
+# R23 — Stop quotation when the target is reached (Quotation.roundingCase)
+[requested_properties.r23_quotation_rounding_case]
+kind = "natural_language"
+property = '''
+A full fill of one base atom with a charge of two quote atoms satisfies a remaining quote target
+of one atom. The accounting returns one base atom. This is the concrete accounting case behind
+the quote-target stopping condition.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- One base atom completes the one-quote-atom target
+'''
+
+# R24 — Local swap settlement and progress (Trading.localProgress)
+[requested_properties.r24_trading_local_progress]
+kind = "natural_language"
+property = '''
+For the complete process_swap_core call, the stated loading, preparation, request, live
+liquidity, funding, range, owner, fee and successful-response conditions, including a positive
+computed output, construct successful execution, transfer requests, a restored seat and a
+represented final market. Positive output is a constructed request; recipient balances depend on
+the token program. The complete process_swap_core call succeeds on the local book under its
+stated initial conditions. The account loader, seat preparation and amount-selection predicates
+connect the public request to the finite matching run. Crossing liquidity, funding, accumulator
+bounds, owner separation, a positive computed output, request and fee conditions, successful
+external responses and market preservation are required. The result gives the transfer requests,
+restored seat and represented final market; it does not assert recipient token balances.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The public accounts satisfy the initial loader checks
+- The local account-loader tail is ready
+- Preparation establishes the seat and token header
+- The actual request selects this amount and slot
+- Liquidity, funding, arithmetic and owner bounds hold
+- The opposing book contains no global orders
+- The individual local matching observations are
+- supplied
+- The settlement and external responses are supplied
+- The computed output amount is positive
+- External calls preserve the required market data
+- The complete swap succeeds with the stated effects
+'''
+
+# R24 — Local swap settlement and progress (Requests.directAmount)
+[requested_properties.r24_requests_direct_amount]
+kind = "natural_language"
+property = '''
+The direct branches of process_swap_core select the fee-adjusted base input or the gross base
+output. The exact-input and base-input flags agree in these branches. This selection performs no
+quotation and leaves the market and state unchanged.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- This request uses one of the two direct base modes
+- Selection returns the fee-adjusted direct base amount
+'''
+
+# R24 — Local swap settlement and progress (Requests.directPreparation)
+[requested_properties.r24_requests_direct_preparation]
+kind = "natural_language"
+property = '''
+The direct request branch of process_swap_core establishes the complete entry conditions for
+matching. The hypotheses describe actual seat preparation, fee observations, the exact-input
+wallet check, separated market and wallet accounts, aggregate capacity and the individual
+matching Clock response.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The actual seat preparation has completed
+- The fee observations give the net and gross amounts
+- The exact-input wallet check is ready
+- The input wallet and market accounts are distinct
+- The input credit fits the aggregate custody range
+- This request uses a direct base amount
+- The next external observation is present
+- The observation is a Clock response
+- The response belongs to the actual Clock request
+- The response decodes to the stated Clock value
+- The direct request establishes matching entry
+'''
+
+# R24 — Local swap settlement and progress (Requests.localQuotation)
+[requested_properties.r24_requests_local_quotation]
+kind = "natural_language"
+property = '''
+The quoted local request branch of process_swap_core computes the base amount from the initial
+book and establishes matching entry. The hypotheses include preparation, fee observations,
+wallet readiness, aggregate capacity, local entries, a successful bounded quote plan and the
+individual quotation and matching Clock responses.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The actual seat preparation has completed
+- The fee observations give the net and gross amounts
+- The exact-input wallet check is ready
+- The input wallet and market accounts are distinct
+- The input credit fits the aggregate custody range
+- This request requires quotation
+- The relevant book entries satisfy local quotation
+- The next external observation is present
+- The observation is a Clock response
+- The response belongs to the actual Clock request
+- The response decodes to the stated Clock value
+- The quote plan selects this finite sequence of fills
+- The selected base sum fits 64 bits
+- The next matching observation is present
+- The observation is a Clock response
+- The response belongs to the actual Clock request
+- The response decodes to the stated matching Clock
+- value
+- Quotation establishes the selected amount and entry
+'''
+
+# R24 — Local swap settlement and progress (Requests.transferAmounts)
+[requested_properties.r24_requests_transfer_amounts]
+kind = "natural_language"
+property = '''
+The amounts returned by the matching phase of process_swap_core equal the base selection and the
+cost computed from the initial book. Preparation, input credit, execution conditions and a
+terminal finite matching history remain explicit. The two conclusions select input and output
+according to the requested direction.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The initial state has the stated prepared seat
+- The input credit and fee observations are established
+- Liquidity, funding and accumulator bounds hold
+- The matching execution conditions hold
+- The actual finite matching run reaches this result
+- The returned input equals the initial-book input cost
+- The returned output equals the initial-book output
+'''
+
+# R24 — Local swap settlement and progress (Preparation.existingSeat)
+[requested_properties.r24_preparation_existing_seat]
+kind = "natural_language"
+property = '''
+The existing-seat preparation of process_swap_core preserves the token header and establishes
+the trading preparation predicate. The initial bytes represent the market, stored reverse prices
+are supported, the actual lookup finds the stated seat and at least two free blocks are
+available.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The validated market data is available initially
+- The data encodes exactly the stated market
+- The initial market satisfies the bid invariant
+- Stored reverse prices satisfy the comparison rules
+- The actual key lookup returns this seat index
+- The indexed seat node is present
+- At least two free blocks are available
+- Preparation preserves the header and existing seat
+'''
+
+# R24 — Local swap settlement and progress (Preparation.temporarySeat)
+[requested_properties.r24_preparation_temporary_seat]
+kind = "natural_language"
+property = '''
+The absent-trader preparation of process_swap_core claims the first free block and preserves the
+token header. The initial market and reverse prices are valid, the key is absent and another
+free block remains. The conclusion identifies the temporary seat and excludes a matching order
+owned by that newly claimed seat.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The validated market data is available initially
+- The data encodes exactly the stated market
+- The initial market satisfies the bid invariant
+- Stored reverse prices satisfy the comparison rules
+- The free list starts with the stated block
+- Another free block remains after the claim
+- The trader key is absent from every stored seat
+- Preparation preserves the header and claims the seat
+- The free list is the remaining tail
+- The saved seat is the newly claimed seat
+- The order uses that newly claimed seat index
+- No opposing order belongs to the new trader seat
+'''
+
+# R25 — Global swap settlement and progress (Trading.globalProgress)
+[requested_properties.r25_trading_global_progress]
+kind = "natural_language"
+property = '''
+For the complete process_swap_core call with initialized global accounts, the corresponding
+loading, preparation, request, liquidity, positive computed output, arithmetic and response
+conditions, plus global eligibility and grouped funding, construct successful execution and
+transfer requests, restore the seat and preserve the represented market. Token-program effects
+remain explicit external conditions. The complete process_swap_core call succeeds with
+initialized global accounts under its stated initial conditions. The proof connects account
+loading, seat preparation and amount selection to finite matching and settlement. It requires
+crossing liquidity, grouped global funding and eligibility, arithmetic and owner conditions, a
+positive computed output, individual observations, successful external responses and market
+preservation. It gives the actual transfer requests, restored seat and represented final market;
+effects of the invoked token program remain outside this result.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The public accounts satisfy the initial loader checks
+- The initialized-global account-loader tail is ready
+- Preparation establishes the seat and token header
+- The actual request selects this amount and slot
+- Liquidity, funding, arithmetic and owner bounds hold
+- Global eligibility and grouped funding hold
+- The individual local matching observations are
+- supplied
+- Each required global fill observation is supplied
+- The terminal global transfer observations are
+- supplied
+- The settlement and external responses are supplied
+- The computed output amount is positive
+- External calls preserve the required market data
+- The complete swap succeeds with the stated effects
+'''
+
+# R25 — Global swap settlement and progress (Requests.globalQuotation)
+[requested_properties.r25_requests_global_quotation]
+kind = "natural_language"
+property = '''
+The quoted global request branch of process_swap_core establishes matching entry and preserves
+the represented global account and mint observations. The hypotheses include preparation, wallet
+and capacity checks, the selected eligible global account, registered and funded owners, a
+bounded quote plan and each required Clock response.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The actual seat preparation has completed
+- The fee observations give the net and gross amounts
+- The exact-input wallet check is ready
+- The input wallet and market accounts are distinct
+- The input credit fits the aggregate custody range
+- This request requires quotation
+- The initial market data is available
+- The data encodes exactly the initial market
+- The selected global bundle is present
+- The global balances are represented initially
+- The mint accounts have the stated initial contents
+- The global and market accounts are distinct
+- The mint remains eligible at the trade entry
+- The next external observation is present
+- The observation is a Clock response
+- The response belongs to the actual Clock request
+- The response decodes to the stated Clock value
+- Every required mint observation is supplied
+- The quote plan selects this finite sequence of
+- fills
+- The selected base sum fits 64 bits
+- The selected global owners are registered and
+- funded
+- The next matching observation is present
+- The observation is a Clock response
+- The response belongs to the actual Clock request
+- The response decodes to the stated matching Clock
+- value
+- Quotation establishes the selected amount and
+- entry
+- The global balance representation is preserved
+- The mint-account observations are preserved
+'''
+
+# R26 — Classification of every returned swap error (Errors.origin)
+[requested_properties.r26_errors_origin]
+kind = "natural_language"
+property = '''
+A returned ProgramError from process_swap_core has a recorded phase origin, intermediate state
+and successful prefix, and each recorded origin yields that error. No well-formed-market premise
+is required; the result does not establish termination. Every returned ProgramError from
+process_swap_core has exactly the recorded phase origin, and each recorded origin yields that
+returned error. The classification retains intermediate states and successful prefixes. It does
+not assume a well-formed market and does not exclude other non-returning execution outcomes.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- Returned errors are exactly the recorded phase origins
+'''
+
+# R27 — Exclude covered internal errors on local swaps (Errors.localExclusions)
+[requested_properties.r27_errors_local_exclusions]
+kind = "natural_language"
+property = '''
+Under the stated preparation, funding, liquidity, arithmetic, observation and terminal-
+settlement conditions, a returned local-swap error has one of the listed settlement origins.
+Request checks, selected fee-mint operations and external transfers remain possible sources. For
+a local-book process_swap_core call satisfying the stated preparation, funding, liquidity,
+arithmetic and observation conditions, a returned error has a listed settlement origin. The
+conclusion excludes the covered internal matching, lookup and restoration failures. Request-
+limit checks, selected fee-mint operations and external transfers remain possible sources.
+Numeric codes alone do not identify the source of an error.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The public accounts satisfy the initial loader checks
+- The local account-loader tail is ready
+- Preparation establishes the seat and token header
+- The input credit and fee observations are established
+- The actual amount selection starts matching here
+- Liquidity, funding, arithmetic and owner bounds hold
+- The opposing book contains no global orders
+- The individual local matching observations are
+- supplied
+- Every terminal matching result satisfies settlement
+- The complete swap returns this program error
+- The error has one of the listed settlement origins
+'''
+
+# R28 — Exclude covered internal errors on global swaps (Errors.globalExclusions)
+[requested_properties.r28_errors_global_exclusions]
+kind = "natural_language"
+property = '''
+Under the corresponding initial conditions, global eligibility, grouped funding and
+observations, a returned global-swap error has a listed global or settlement origin. Pending
+global transfers, request checks, fee-mint operations and token transfers remain possible
+sources. For process_swap_core with initialized global accounts and the stated initial
+conditions, a returned error has a listed global or settlement origin. The conditions retain
+grouped global funding, eligibility, arithmetic, observations and settlement readiness. The
+classification distinguishes pending global transfers, request checks, fee-mint operations and
+token transfers from the internal errors excluded by the proof.
+
+Conditions and conclusions from the assessed claim, in declaration order:
+- The public accounts satisfy the initial loader checks
+- The initialized-global account-loader tail is ready
+- Preparation establishes the seat and token header
+- The input credit and fee observations are established
+- The actual amount selection starts matching here
+- Liquidity, funding, arithmetic and owner bounds hold
+- Global eligibility and grouped funding hold
+- The individual local matching observations are
+- supplied
+- Each required global fill observation is supplied
+- The terminal global observations return normally
+- Every terminal matching result satisfies settlement
+- The complete swap returns this program error
+- The error has a listed global or settlement origin
+'''
