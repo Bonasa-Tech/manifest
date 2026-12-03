@@ -14,8 +14,11 @@ import { PROGRAM_ID as MANIFEST_PROGRAM_ID } from '../src/manifest';
 import { getGlobalAddress, getGlobalVaultAddress } from '../src/utils/global';
 import { getVaultAddress } from '../src/utils/market';
 import {
+  BAND_FINE,
+  BAND_TIGHT,
   LIQUIDITY_WRAPPER_PROGRAM_ID,
   LadderBand,
+  MAX_BAND_LEVELS,
   MAX_ORDERS_PER_PLACE,
   MAX_TOTAL_ORDERS,
   POSITION_HEADER_SIZE,
@@ -40,19 +43,21 @@ const idl = require('../../idl/liquidity_wrapper.json');
 
 const BANDS: LadderBand[] = [
   flatBand({
-    loBp: -500,
-    hiBp: -10,
+    lo: -500,
+    hi: -10,
     levels: 5,
-    spreadE1: 25,
+    spread: 25,
     sizeQuoteAtoms: 1_000n,
   }),
   // Asks whose sizes taper and whose spreads widen away from the price.
   {
-    loBp: 10,
-    hiBp: 500,
+    lo: 10,
+    hi: 500,
     levels: 10,
-    spreadLoE1: 40,
-    spreadHiE1: 200,
+    tight: false,
+    fine: false,
+    spreadLo: 40,
+    spreadHi: 200,
     sizeLoQuoteAtoms: 2n ** 40n,
     sizeHiQuoteAtoms: 2_000_000n,
   },
@@ -98,7 +103,10 @@ describe('Liquidity wrapper client', () => {
     const bytes = encodeLadder(BANDS);
     assert.equal(bytes.length, 4 + 2 * 26);
     assert.deepEqual(decodeLadder(bytes), BANDS);
-    // lo i16, hi i16, levels u16, spread lo and hi u16, size lo and hi u64.
+    // version, band count, flags, reserved.
+    assert.deepEqual([...bytes.subarray(0, 4)], [2, 2, 0, 0]);
+    // lo i16, hi i16, levels u8, flags u8, spread lo and hi u16, size lo and
+    // hi u64. Without flags, as a u16 level count read before there were any.
     assert.deepEqual(
       [...bytes.subarray(4 + 26, 4 + 26 + 10)],
       [10, 0, 244, 1, 10, 0, 40, 0, 200, 0],
@@ -107,27 +115,54 @@ describe('Liquidity wrapper client', () => {
     assert.equal(bytes.readBigUInt64LE(4 + 26 + 18), 2_000_000n);
   });
 
+  it('Band flags round trip', () => {
+    const bands: LadderBand[] = [
+      { ...BANDS[0], tight: true },
+      { ...BANDS[1], fine: true },
+      { ...BANDS[1], tight: true, fine: true },
+    ];
+    const bytes = encodeLadder(bands);
+    assert.equal(bytes.length, 4 + 3 * 26);
+    assert.deepEqual([...bytes.subarray(0, 4)], [2, 3, 0, 0]);
+    assert.deepEqual(
+      [0, 1, 2].map((i) => bytes[4 + i * 26 + 5]),
+      [BAND_TIGHT, BAND_FINE, BAND_TIGHT | BAND_FINE],
+    );
+    assert.deepEqual(decodeLadder(bytes), bands);
+    // Reserved bytes and flags this client does not know are refused, not
+    // misread.
+    for (const [at, value] of [
+      [2, 1],
+      [3, 1],
+      [4 + 5, 4],
+    ]) {
+      const odd = Buffer.from(bytes);
+      odd[at] = value;
+      assert.throws(() => decodeLadder(odd));
+    }
+  });
+
   it('Band levels run in a straight line between the ends', () => {
     const [flat, shaped] = BANDS;
     assert.deepEqual(bandLevelShape(flat, 3), {
-      spreadE1: 25,
+      spread: 25,
       sizeQuoteAtoms: 1_000n,
     });
     assert.deepEqual(bandLevelShape(shaped, 0), {
-      spreadE1: 40,
+      spread: 40,
       sizeQuoteAtoms: 2n ** 40n,
     });
     assert.deepEqual(bandLevelShape(shaped, 9), {
-      spreadE1: 200,
+      spread: 200,
       sizeQuoteAtoms: 2_000_000n,
     });
     // Rounded towards the low end, as the program does.
     assert.deepEqual(bandLevelShape(shaped, 4), {
-      spreadE1: 40 + Math.floor((160 * 4) / 9),
+      spread: 40 + Math.floor((160 * 4) / 9),
       sizeQuoteAtoms: 2n ** 40n - ((2n ** 40n - 2_000_000n) * 4n) / 9n,
     });
     assert.deepEqual(bandLevelShape({ ...shaped, levels: 1 }, 0), {
-      spreadE1: 40,
+      spread: 40,
       sizeQuoteAtoms: 2n ** 40n,
     });
   });
@@ -137,17 +172,26 @@ describe('Liquidity wrapper client', () => {
     const refused: LadderBand[][] = [
       [],
       [{ ...flat, levels: 0 }],
-      [{ ...flat, hiBp: flat.loBp }],
-      [{ ...flat, loBp: -10_000 }],
-      [{ ...shaped, spreadLoE1: 0 }],
-      [{ ...shaped, spreadHiE1: 0 }],
-      [{ ...flat, levels: MAX_TOTAL_ORDERS }, flat],
+      [{ ...flat, levels: MAX_BAND_LEVELS + 1 }],
+      [{ ...flat, hi: flat.lo }],
+      [{ ...flat, lo: -10_000 }],
+      [{ ...shaped, spreadLo: 0 }],
+      [{ ...shaped, spreadHi: 0 }],
+      [
+        ...Array(4).fill({ ...flat, levels: MAX_BAND_LEVELS }),
+        { ...flat, levels: 5 },
+      ],
       Array(40).fill(flat),
     ];
     for (const bands of refused) {
       assert.throws(() => encodeLadder(bands));
     }
-    encodeLadder([{ ...flat, levels: MAX_TOTAL_ORDERS }]);
+    // A fine band's edges, in hundredths, are always above -100%.
+    encodeLadder([{ ...flat, lo: -32_768, hi: -1, fine: true }]);
+    encodeLadder([
+      ...Array(4).fill({ ...flat, levels: MAX_BAND_LEVELS }),
+      { ...flat, levels: MAX_TOTAL_ORDERS - 4 * MAX_BAND_LEVELS },
+    ]);
     assert.equal(encodeLadder(Array(39).fill(flat)).length, 1018);
   });
 
