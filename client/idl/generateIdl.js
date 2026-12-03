@@ -13,7 +13,7 @@ const rootDir = path.join(__dirname, '..', '..', '.crates');
 
 async function main() {
   console.log('Root dir address:', rootDir);
-  ['manifest', 'wrapper'].map(async (programName) => {
+  ['manifest', 'wrapper', 'liquidity-wrapper'].map(async (programName) => {
     const programDir = path.join(
       __dirname,
       '..',
@@ -351,6 +351,25 @@ function modifyIdlCore(programName) {
         case 'Defrag': {
           // The optional u32 relocation budget is raw trailing bytes, not a
           // Borsh arg; callers append it to the built instruction's data.
+          break;
+        }
+        default: {
+          console.log(instruction);
+          throw new Error('Unexpected instruction');
+        }
+      }
+    }
+  } else if (programName == 'liquidity_wrapper') {
+    for (const instruction of idl.instructions) {
+      switch (instruction.name) {
+        case 'CreatePosition':
+        case 'PlaceOrders':
+        case 'ClosePosition':
+        case 'CancelOrders': {
+          // The data after the tag is raw little-endian bytes ending in a
+          // list without a length prefix, not a Borsh arg; see each
+          // variant's docs in instruction.rs. Callers append it to the built
+          // instruction's data.
           break;
         }
         default: {

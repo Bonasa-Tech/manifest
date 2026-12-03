@@ -1,0 +1,451 @@
+{
+  "version": "0.1.0",
+  "name": "liquidity_wrapper",
+  "instructions": [
+    {
+      "name": "CreatePosition",
+      "accounts": [
+        {
+          "name": "owner",
+          "isMut": true,
+          "isSigner": true,
+          "docs": [
+            "Owner of the position, pays rent"
+          ]
+        },
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Position PDA, seeds are [b'position', owner, market, created_at as u32 le bytes]"
+          ]
+        },
+        {
+          "name": "trader",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Trader PDA, seeds are [b'trader', position]"
+          ]
+        },
+        {
+          "name": "market",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Account holding all market state"
+          ]
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "System program"
+          ]
+        },
+        {
+          "name": "manifestProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Manifest program"
+          ]
+        },
+        {
+          "name": "baseMint",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Base mint"
+          ]
+        },
+        {
+          "name": "quoteMint",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Quote mint"
+          ]
+        }
+      ],
+      "args": [],
+      "discriminant": {
+        "type": "u8",
+        "value": 0
+      }
+    },
+    {
+      "name": "PlaceOrders",
+      "accounts": [
+        {
+          "name": "owner",
+          "isMut": true,
+          "isSigner": true,
+          "docs": [
+            "Owner of the position"
+          ]
+        },
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Position PDA"
+          ]
+        },
+        {
+          "name": "trader",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Trader PDA, seeds are [b'trader', position]"
+          ]
+        },
+        {
+          "name": "market",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Account holding all market state"
+          ]
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "System program"
+          ]
+        },
+        {
+          "name": "manifestProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Manifest program"
+          ]
+        },
+        {
+          "name": "baseMint",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Base mint"
+          ]
+        },
+        {
+          "name": "quoteMint",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Quote mint"
+          ]
+        },
+        {
+          "name": "ownerBase",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Owner base token account"
+          ]
+        },
+        {
+          "name": "ownerQuote",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Owner quote token account"
+          ]
+        },
+        {
+          "name": "traderBase",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Base token account the trader PDA owns"
+          ]
+        },
+        {
+          "name": "traderQuote",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Quote token account the trader PDA owns"
+          ]
+        },
+        {
+          "name": "baseVault",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Base vault PDA, seeds are [b'vault', market, base_mint]"
+          ]
+        },
+        {
+          "name": "quoteVault",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Quote vault PDA, seeds are [b'vault', market, quote_mint]"
+          ]
+        },
+        {
+          "name": "baseTokenProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Token program(22) base"
+          ]
+        },
+        {
+          "name": "quoteTokenProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Token program(22) quote"
+          ]
+        },
+        {
+          "name": "baseGlobal",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Base global account"
+          ]
+        },
+        {
+          "name": "baseGlobalVault",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Base global vault"
+          ]
+        },
+        {
+          "name": "quoteGlobal",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Quote global account"
+          ]
+        },
+        {
+          "name": "quoteGlobalVault",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Quote global vault"
+          ]
+        }
+      ],
+      "args": [],
+      "discriminant": {
+        "type": "u8",
+        "value": 1
+      }
+    },
+    {
+      "name": "ClosePosition",
+      "accounts": [
+        {
+          "name": "owner",
+          "isMut": true,
+          "isSigner": true,
+          "docs": [
+            "Owner of the position"
+          ]
+        },
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Position PDA"
+          ]
+        },
+        {
+          "name": "trader",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Trader PDA, seeds are [b'trader', position]"
+          ]
+        },
+        {
+          "name": "market",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Account holding all market state"
+          ]
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "System program"
+          ]
+        },
+        {
+          "name": "manifestProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Manifest program"
+          ]
+        },
+        {
+          "name": "baseMint",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Base mint"
+          ]
+        },
+        {
+          "name": "quoteMint",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Quote mint"
+          ]
+        },
+        {
+          "name": "ownerBase",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Owner base token account"
+          ]
+        },
+        {
+          "name": "ownerQuote",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Owner quote token account"
+          ]
+        },
+        {
+          "name": "traderBase",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Base token account the trader PDA owns"
+          ]
+        },
+        {
+          "name": "traderQuote",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Quote token account the trader PDA owns"
+          ]
+        },
+        {
+          "name": "baseVault",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Base vault PDA, seeds are [b'vault', market, base_mint]"
+          ]
+        },
+        {
+          "name": "quoteVault",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Quote vault PDA, seeds are [b'vault', market, quote_mint]"
+          ]
+        },
+        {
+          "name": "baseTokenProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Token program(22) base"
+          ]
+        },
+        {
+          "name": "quoteTokenProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Token program(22) quote"
+          ]
+        }
+      ],
+      "args": [],
+      "discriminant": {
+        "type": "u8",
+        "value": 2
+      }
+    },
+    {
+      "name": "CancelOrders",
+      "accounts": [
+        {
+          "name": "owner",
+          "isMut": false,
+          "isSigner": true,
+          "docs": [
+            "Owner of the position"
+          ]
+        },
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Position PDA"
+          ]
+        },
+        {
+          "name": "trader",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Trader PDA, seeds are [b'trader', position]"
+          ]
+        },
+        {
+          "name": "market",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Account holding all market state"
+          ]
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "System program"
+          ]
+        },
+        {
+          "name": "manifestProgram",
+          "isMut": false,
+          "isSigner": false,
+          "docs": [
+            "Manifest program"
+          ]
+        }
+      ],
+      "args": [],
+      "discriminant": {
+        "type": "u8",
+        "value": 3
+      }
+    }
+  ],
+  "metadata": {
+    "origin": "shank",
+    "address": "LmNFSyRwGNzN8VxzoUXkFr8zr6qDjDJQjGqz9krEEFT"
+  },
+  "events": []
+}
