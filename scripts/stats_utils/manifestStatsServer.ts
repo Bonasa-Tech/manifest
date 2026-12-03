@@ -50,6 +50,7 @@ import {
 } from './marketFetcher';
 import { calculateTraderPnL } from './pnl';
 import { TraderVolumeIndex } from './traderVolumeIndex';
+import { fetchUsdPrices, isAnchorQuote } from './quotePricing';
 import { CompleteFillsQueryOptions, CompleteFillsQueryResult } from './types';
 import { positiveIntFromEnv } from './httpValidation';
 import { withRetry } from './utils';
@@ -99,6 +100,10 @@ export class ManifestStatsServer {
   // market is added to `markets`. Insertion order within each list mirrors the
   // `markets` map, preserving the original "first matching market" behavior.
   private baseMintToStablecoinMarkets: Map<string, string[]> = new Map();
+
+  // USD per whole raw token for non-anchor quote mints (see quotePricing).
+  // Refreshed each checkpoint; the last price is kept on failure.
+  private usdPriceByMint: Map<string, number> = new Map();
 
   // Tickers. Ticker from metaplex metadata with a fallback to spl token
   // registry for old stuff like wsol.
@@ -888,6 +893,14 @@ export class ManifestStatsServer {
         this.addTraderNotionalVolume(actualTaker, 'taker', notionalVolume);
         this.addTraderNotionalVolume(maker, 'maker', notionalVolume);
       }
+    } else {
+      const notionalVolume =
+        (safeAtomsToNumber(quoteAtoms) / 10 ** marketObject.quoteDecimals()) *
+        (this.usdPriceByMint.get(quoteMint) ?? 0);
+      if (notionalVolume > 0) {
+        this.addTraderNotionalVolume(actualTaker, 'taker', notionalVolume);
+        this.addTraderNotionalVolume(maker, 'maker', notionalVolume);
+      }
     }
   }
 
@@ -1249,6 +1262,7 @@ export class ManifestStatsServer {
    * Periodically save the volume so a 24 hour rolling volume can be calculated.
    */
   async advanceCheckpoints(): Promise<void> {
+    await this.refreshUsdPrices();
     await this.fillMutex.runExclusive(async () => {
       console.log('Advancing checkpoints');
 
@@ -1849,7 +1863,12 @@ export class ManifestStatsServer {
         return;
       }
 
-      // If we can't convert to USD, don't include it
+      // Any other quote (stocks, ...) with a known USD price. If we can't
+      // convert to USD, don't include it.
+      const quotePrice = this.usdPriceByMint.get(quoteMint);
+      if (quotePrice !== undefined) {
+        notionalByMarket[marketPk] = quoteVolume * quotePrice;
+      }
     });
 
     return notionalByMarket;
@@ -1857,6 +1876,31 @@ export class ManifestStatsServer {
 
   getNotionalJson(): string {
     return this.cachedNotionalJson;
+  }
+
+  /**
+   * Refresh USD prices of every non-anchor quote mint, including quiet
+   * markets because lifetime volume needs them too.
+   */
+  private async refreshUsdPrices(): Promise<void> {
+    const mints: Set<string> = new Set();
+    this.markets.forEach((market: Market) => {
+      const quoteMint: string = market.quoteMint().toBase58();
+      if (!isAnchorQuote(quoteMint)) {
+        mints.add(quoteMint);
+      }
+    });
+    if (mints.size === 0) {
+      return;
+    }
+    try {
+      const prices = await fetchUsdPrices(this.connection, [...mints]);
+      prices.forEach((price: number, mint: string) =>
+        this.usdPriceByMint.set(mint, price),
+      );
+    } catch (error) {
+      console.error('Failed to refresh USD prices, keeping last:', error);
+    }
   }
 
   /**
@@ -1915,6 +1959,7 @@ export class ManifestStatsServer {
         marketProgramAccounts,
         solPrice,
         cbbtcPrice,
+        this.usdPriceByMint,
       );
       this.cachedVolumeJson = JSON.stringify(await this.getVolume());
     } catch (error) {

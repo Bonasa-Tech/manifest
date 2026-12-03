@@ -138,12 +138,14 @@ export async function sendDiscordNotification(
  * @param marketProgramAccounts - Array of market program accounts
  * @param solPrice - SOL price in USDC (normalized)
  * @param cbbtcPrice - CBBTC price in USDC (normalized)
+ * @param usdPriceByMint - USD per whole raw token for other quote mints
  * @returns Total lifetime volume in USDC equivalent
  */
 export function getLifetimeVolumeForMarkets(
   marketProgramAccounts: GetProgramAccountsResponse,
   solPrice: number,
   cbbtcPrice: number,
+  usdPriceByMint: ReadonlyMap<string, number> = new Map(),
 ): number {
   return marketProgramAccounts
     .map(
@@ -183,7 +185,11 @@ export function getLifetimeVolumeForMarkets(
             return cbbtcVolumeNormalized * cbbtcPrice;
           }
 
-          return 0;
+          // Any other quote with a known USD price
+          return (
+            (Number(market.quoteVolume()) / 10 ** market.quoteDecimals()) *
+            (usdPriceByMint.get(quoteMint) ?? 0)
+          );
         } catch (err) {
           console.error('Error processing market account:', err);
           return 0;
