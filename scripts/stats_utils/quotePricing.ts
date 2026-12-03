@@ -5,9 +5,32 @@ const PRICE_API: string = 'https://coins.llama.fi/prices/current/';
 const PRICE_BATCH_SIZE: number = 50;
 const MINT_BATCH_SIZE: number = 100;
 const PRICE_TIMEOUT_MS: number = 10_000;
+// Cap on a whole refresh, including RPC calls, which have no timeout.
+export const PRICE_REFRESH_TIMEOUT_MS: number = 30_000;
 // DefiLlama scores thin or disagreeing sources lower. Anyone can create a
 // market, so low-confidence prices are treated as unknown.
 const MIN_PRICE_CONFIDENCE: number = 0.9;
+
+/** Reject if the promise has not settled within timeoutMs. */
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface LlamaPrices {
   coins?: Record<string, { price?: number; confidence?: number }>;

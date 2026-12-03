@@ -4,6 +4,7 @@ import {
   isAnchorQuote,
   parseLlamaPrices,
   scaledUiMultiplier,
+  withTimeout,
 } from '../../../scripts/stats_utils/quotePricing';
 import { STABLECOIN_MINTS } from '../../../scripts/stats_utils/constants';
 
@@ -39,6 +40,17 @@ describe('Quote pricing', () => {
     assert.equal(scaledUiMultiplier(mint, 99), 1);
     assert.equal(scaledUiMultiplier(mint, 100), 8);
     assert.equal(scaledUiMultiplier({ info: {} }, 100), 1);
+  });
+
+  it('rejects a hung refresh and passes through a settled one', async () => {
+    assert.equal(await withTimeout(Promise.resolve(1), 1_000), 1);
+    let message = '';
+    try {
+      await withTimeout(new Promise(() => {}), 10);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    assert.equal(message, 'Timed out after 10ms');
   });
 
   it('has only valid stablecoin mints', () => {

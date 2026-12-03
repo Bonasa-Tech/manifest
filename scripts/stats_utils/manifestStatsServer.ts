@@ -50,7 +50,12 @@ import {
 } from './marketFetcher';
 import { calculateTraderPnL } from './pnl';
 import { TraderVolumeIndex } from './traderVolumeIndex';
-import { fetchUsdPrices, isAnchorQuote } from './quotePricing';
+import {
+  fetchUsdPrices,
+  isAnchorQuote,
+  PRICE_REFRESH_TIMEOUT_MS,
+  withTimeout,
+} from './quotePricing';
 import { CompleteFillsQueryOptions, CompleteFillsQueryResult } from './types';
 import { positiveIntFromEnv } from './httpValidation';
 import { withRetry } from './utils';
@@ -1894,7 +1899,11 @@ export class ManifestStatsServer {
       return;
     }
     try {
-      const prices = await fetchUsdPrices(this.connection, [...mints]);
+      // Checkpoints wait for this, so a hung request must not stall them.
+      const prices = await withTimeout(
+        fetchUsdPrices(this.connection, [...mints]),
+        PRICE_REFRESH_TIMEOUT_MS,
+      );
       prices.forEach((price: number, mint: string) =>
         this.usdPriceByMint.set(mint, price),
       );
