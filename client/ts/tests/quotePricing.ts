@@ -46,7 +46,7 @@ describe('Quote pricing', () => {
     assert.equal(scaledUiMultiplier(null, 100), 1);
   });
 
-  it('reads mints once, and re-reads scaled mints hourly', async () => {
+  it('skips scaled mints, reads plain mints once, re-reads scaled hourly', async () => {
     const plain = new PublicKey(1).toBase58();
     const scaled = new PublicKey(2).toBase58();
     const reads: string[][] = [];
@@ -92,7 +92,7 @@ describe('Quote pricing', () => {
       const cache: MintScaleCache = new Map();
       const prices = await fetchUsdPrices(connection, [plain, scaled], cache);
       assert.equal(prices.get(plain), 2);
-      assert.equal(prices.get(scaled), 24);
+      assert.isFalse(prices.has(scaled));
 
       await fetchUsdPrices(connection, [plain, scaled], cache);
       assert.equal(reads.length, 1);

@@ -102,9 +102,12 @@ export type MintScaleCache = Map<
 >;
 
 /**
- * USD prices per whole raw token. The API quotes scaled tokens (xStocks after a
- * split, for example) per UI unit while Manifest volume is in raw units, so
- * each price is multiplied by the mint's multiplier. Unpriced mints are absent.
+ * USD prices per whole raw token. Unpriced mints are absent.
+ *
+ * Mints whose active scaled-UI multiplier is not 1 (a stock after a split, for
+ * example) are left out. Manifest volume is in raw tokens, but the API quotes
+ * some issuers per UI share (Backpack, xStocks) and others per raw token
+ * (Ondo), and the response does not say which.
  */
 export async function fetchUsdPrices(
   connection: Connection,
@@ -157,8 +160,8 @@ export async function fetchUsdPrices(
   const nowSec: number = Math.floor(nowMs / 1000);
   uiPrices.forEach((price: number, mint: string) => {
     const cached = mintCache.get(mint);
-    if (cached) {
-      prices.set(mint, price * scaledUiMultiplier(cached.state, nowSec));
+    if (cached && scaledUiMultiplier(cached.state, nowSec) === 1) {
+      prices.set(mint, price);
     }
   });
   return prices;

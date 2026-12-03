@@ -1917,9 +1917,16 @@ export class ManifestStatsServer {
         fetchUsdPrices(this.connection, [...mints], this.mintScaleCache),
         PRICE_REFRESH_TIMEOUT_MS,
       );
-      prices.forEach((price: number, mint: string) =>
-        this.usdPriceByMint.set(mint, price),
-      );
+      // A mint missing from a successful refresh (now scaled, or no longer
+      // confidently priced) stops counting rather than keeping its old price.
+      mints.forEach((mint: string) => {
+        const price: number | undefined = prices.get(mint);
+        if (price === undefined) {
+          this.usdPriceByMint.delete(mint);
+        } else {
+          this.usdPriceByMint.set(mint, price);
+        }
+      });
     } catch (error) {
       console.error('Failed to refresh USD prices, keeping last:', error);
     }
