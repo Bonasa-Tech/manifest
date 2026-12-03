@@ -53,6 +53,7 @@ import { TraderVolumeIndex } from './traderVolumeIndex';
 import {
   fetchUsdPrices,
   isAnchorQuote,
+  MintScaleCache,
   PRICE_REFRESH_TIMEOUT_MS,
   withTimeout,
 } from './quotePricing';
@@ -109,6 +110,7 @@ export class ManifestStatsServer {
   // USD per whole raw token for non-anchor quote mints (see quotePricing).
   // Refreshed each checkpoint; the last price is kept on failure.
   private usdPriceByMint: Map<string, number> = new Map();
+  private mintScaleCache: MintScaleCache = new Map();
 
   // Tickers. Ticker from metaplex metadata with a fallback to spl token
   // registry for old stuff like wsol.
@@ -1883,15 +1885,26 @@ export class ManifestStatsServer {
     return this.cachedNotionalJson;
   }
 
+  /** Whether a market has filled, on-chain or since this server started. */
+  private hasFills(marketPk: string, market: Market): boolean {
+    return (
+      market.quoteVolume() > BigInt(0) ||
+      (this.quoteVolumeAtomsSinceLastCheckpoint.get(marketPk) ?? 0) > 0 ||
+      (this.quoteVolumeAtomsCheckpoints.get(marketPk) ?? []).some(
+        (atoms: number) => atoms > 0,
+      )
+    );
+  }
+
   /**
-   * Refresh USD prices of every non-anchor quote mint, including quiet
-   * markets because lifetime volume needs them too.
+   * Refresh USD prices of non-anchor quote mints on markets that have ever
+   * filled. Quiet markets are included because lifetime volume needs them.
    */
   private async refreshUsdPrices(): Promise<void> {
     const mints: Set<string> = new Set();
-    this.markets.forEach((market: Market) => {
+    this.markets.forEach((market: Market, marketPk: string) => {
       const quoteMint: string = market.quoteMint().toBase58();
-      if (!isAnchorQuote(quoteMint)) {
+      if (!isAnchorQuote(quoteMint) && this.hasFills(marketPk, market)) {
         mints.add(quoteMint);
       }
     });
@@ -1901,7 +1914,7 @@ export class ManifestStatsServer {
     try {
       // Checkpoints wait for this, so a hung request must not stall them.
       const prices = await withTimeout(
-        fetchUsdPrices(this.connection, [...mints]),
+        fetchUsdPrices(this.connection, [...mints], this.mintScaleCache),
         PRICE_REFRESH_TIMEOUT_MS,
       );
       prices.forEach((price: number, mint: string) =>

@@ -10,6 +10,9 @@ export const PRICE_REFRESH_TIMEOUT_MS: number = 30_000;
 // DefiLlama scores thin or disagreeing sources lower. Anyone can create a
 // market, so low-confidence prices are treated as unknown.
 const MIN_PRICE_CONFIDENCE: number = 0.9;
+// Issuers can schedule a new scaled-UI multiplier, so re-read those mints now
+// and then. Mints without the extension can never gain it and are read once.
+const SCALED_MINT_REFRESH_MS: number = 60 * 60 * 1000;
 
 /** Reject if the promise has not settled within timeoutMs. */
 export async function withTimeout<T>(
@@ -61,11 +64,20 @@ export function parseLlamaPrices(response: LlamaPrices): Map<string, number> {
   return prices;
 }
 
-/** Active Token-2022 scaled-UI multiplier of a jsonParsed mint; 1 if none. */
-export function scaledUiMultiplier(parsedMint: any, nowSec: number): number {
-  const state = parsedMint?.info?.extensions?.find(
-    (e: any) => e.extension === 'scaledUiAmountConfig',
-  )?.state;
+/** Scaled-UI config of a jsonParsed mint, or null if it has none. */
+export function scaledUiState(parsedMint: any): ScaledUiState | null {
+  return (
+    parsedMint?.info?.extensions?.find(
+      (e: any) => e.extension === 'scaledUiAmountConfig',
+    )?.state ?? null
+  );
+}
+
+/** Multiplier of a scaled-UI config active at nowSec; 1 if none. */
+export function scaledUiMultiplier(
+  state: ScaledUiState | null,
+  nowSec: number,
+): number {
   if (!state) {
     return 1;
   }
@@ -77,6 +89,18 @@ export function scaledUiMultiplier(parsedMint: any, nowSec: number): number {
   return Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1;
 }
 
+export interface ScaledUiState {
+  multiplier: string | number;
+  newMultiplier: string | number;
+  newMultiplierEffectiveTimestamp: string | number;
+}
+
+/** Cached scaled-UI config per mint, kept by the caller across refreshes. */
+export type MintScaleCache = Map<
+  string,
+  { state: ScaledUiState | null; fetchedMs: number }
+>;
+
 /**
  * USD prices per whole raw token. The API quotes scaled tokens (xStocks after a
  * split, for example) per UI unit while Manifest volume is in raw units, so
@@ -85,6 +109,7 @@ export function scaledUiMultiplier(parsedMint: any, nowSec: number): number {
 export async function fetchUsdPrices(
   connection: Connection,
   mints: string[],
+  mintCache: MintScaleCache = new Map(),
 ): Promise<Map<string, number>> {
   const uiPrices: Map<string, number> = new Map();
   for (let i = 0; i < mints.length; i += PRICE_BATCH_SIZE) {
@@ -103,23 +128,38 @@ export async function fetchUsdPrices(
     );
   }
 
-  const priced: string[] = [...uiPrices.keys()];
-  const prices: Map<string, number> = new Map();
-  const nowSec: number = Math.floor(Date.now() / 1000);
-  for (let i = 0; i < priced.length; i += MINT_BATCH_SIZE) {
-    const batch: string[] = priced.slice(i, i + MINT_BATCH_SIZE);
+  const nowMs: number = Date.now();
+  const stale: string[] = [...uiPrices.keys()].filter((mint: string) => {
+    const cached = mintCache.get(mint);
+    return (
+      !cached ||
+      (cached.state !== null &&
+        nowMs - cached.fetchedMs >= SCALED_MINT_REFRESH_MS)
+    );
+  });
+  for (let i = 0; i < stale.length; i += MINT_BATCH_SIZE) {
+    const batch: string[] = stale.slice(i, i + MINT_BATCH_SIZE);
     const { value } = await connection.getMultipleParsedAccounts(
       batch.map((mint: string) => new PublicKey(mint)),
     );
     batch.forEach((mint: string, j: number) => {
       const data = value[j]?.data;
       if (data && 'parsed' in data) {
-        prices.set(
-          mint,
-          uiPrices.get(mint)! * scaledUiMultiplier(data.parsed, nowSec),
-        );
+        mintCache.set(mint, {
+          state: scaledUiState(data.parsed),
+          fetchedMs: nowMs,
+        });
       }
     });
   }
+
+  const prices: Map<string, number> = new Map();
+  const nowSec: number = Math.floor(nowMs / 1000);
+  uiPrices.forEach((price: number, mint: string) => {
+    const cached = mintCache.get(mint);
+    if (cached) {
+      prices.set(mint, price * scaledUiMultiplier(cached.state, nowSec));
+    }
+  });
   return prices;
 }

@@ -1,9 +1,12 @@
 import { assert } from 'chai';
 import { PublicKey } from '@solana/web3.js';
 import {
+  fetchUsdPrices,
   isAnchorQuote,
+  MintScaleCache,
   parseLlamaPrices,
   scaledUiMultiplier,
+  scaledUiState,
   withTimeout,
 } from '../../../scripts/stats_utils/quotePricing';
 import { STABLECOIN_MINTS } from '../../../scripts/stats_utils/constants';
@@ -37,9 +40,70 @@ describe('Quote pricing', () => {
         ],
       },
     };
-    assert.equal(scaledUiMultiplier(mint, 99), 1);
-    assert.equal(scaledUiMultiplier(mint, 100), 8);
-    assert.equal(scaledUiMultiplier({ info: {} }, 100), 1);
+    assert.equal(scaledUiMultiplier(scaledUiState(mint), 99), 1);
+    assert.equal(scaledUiMultiplier(scaledUiState(mint), 100), 8);
+    assert.isNull(scaledUiState({ info: {} }));
+    assert.equal(scaledUiMultiplier(null, 100), 1);
+  });
+
+  it('reads mints once, and re-reads scaled mints hourly', async () => {
+    const plain = new PublicKey(1).toBase58();
+    const scaled = new PublicKey(2).toBase58();
+    const reads: string[][] = [];
+    const connection: any = {
+      getMultipleParsedAccounts: async (keys: PublicKey[]) => {
+        reads.push(keys.map((key) => key.toBase58()));
+        return {
+          value: keys.map((key) => ({
+            data: {
+              parsed: {
+                info:
+                  key.toBase58() === scaled
+                    ? {
+                        extensions: [
+                          {
+                            extension: 'scaledUiAmountConfig',
+                            state: {
+                              multiplier: '8',
+                              newMultiplier: '8',
+                              newMultiplierEffectiveTimestamp: 0,
+                            },
+                          },
+                        ],
+                      }
+                    : {},
+              },
+            },
+          })),
+        };
+      },
+    };
+    const realFetch = global.fetch;
+    global.fetch = (async () => ({
+      ok: true,
+      json: async () => ({
+        coins: {
+          [`solana:${plain}`]: { price: 2, confidence: 0.99 },
+          [`solana:${scaled}`]: { price: 3, confidence: 0.99 },
+        },
+      }),
+    })) as any;
+    try {
+      const cache: MintScaleCache = new Map();
+      const prices = await fetchUsdPrices(connection, [plain, scaled], cache);
+      assert.equal(prices.get(plain), 2);
+      assert.equal(prices.get(scaled), 24);
+
+      await fetchUsdPrices(connection, [plain, scaled], cache);
+      assert.equal(reads.length, 1);
+
+      cache.get(plain)!.fetchedMs -= 2 * 60 * 60 * 1000;
+      cache.get(scaled)!.fetchedMs -= 2 * 60 * 60 * 1000;
+      await fetchUsdPrices(connection, [plain, scaled], cache);
+      assert.deepEqual(reads[1], [scaled]);
+    } finally {
+      global.fetch = realFetch;
+    }
   });
 
   it('rejects a hung refresh and passes through a settled one', async () => {
