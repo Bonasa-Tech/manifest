@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796270033947,
+  "lastUpdate": 1796296351922,
   "repoUrl": "https://github.com/Bonasa-Tech/manifest",
   "entries": {
     "CU Benchmark": [
@@ -15869,6 +15869,72 @@ window.BENCHMARK_DATA = {
           {
             "name": "MFX_99",
             "value": 2388,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@maximilianschneider.net",
+            "name": "Maximilian Schneider",
+            "username": "mschneider"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bf5171cf916b6f941f666e4c659171365f039ded",
+          "message": "Add liquidity-wrapper: a reverse-order ladder run as its own position (#780)\n\n* Add liquidity-wrapper: a reverse-order ladder run as its own position\n\nA strategy that lays reverse orders around a price on a Manifest market\nhas no on-chain record of what it started with, so its return cannot be\ncompared with simply holding the opening mix. Orders placed from the\nowner's own seat also mix with everything else the owner does on the\nmarket.\n\nThe liquidity wrapper runs one ladder as a position of its own:\n\n- CreatePosition makes a PDA per (owner, market, creation time) holding\n  the opening price and the ladder, plus a trader PDA that claims a seat\n  of its own on the market. Orders, balances and fills are therefore the\n  position's alone. Creation survives lamports sent to the address\n  beforehand, so nobody can block the next positions with a transfer.\n- PlaceOrders computes the named orders on chain from the stored ladder\n  and opening price, pulls exactly what they need from the owner's token\n  accounts into the seat and lays them as reverse orders (ReverseTight\n  under 6.6 bps). A bitmap marks each order placed, so none goes out\n  twice and a placement cut short resumes from chain data. Each batch\n  adds what it took to the opening snapshot. An order that traded more\n  than 1% of its size on the way in fails the batch with\n  ERROR_ORDER_CROSSED, since it met a book far from the opening price.\n  Batches are capped at 85 orders by Manifest's 1 KiB return data.\n- ClosePosition cancels every order of the seat, withdraws the balances\n  to the owner, closes the trader's token accounts and records the\n  closing snapshot. After that the account never changes again.\n- CancelOrders cancels the seat's orders at given market indices, for\n  ladders too long to cancel inside one ClosePosition. The first one\n  records the closing price and refuses further PlaceOrders.\n\nThe ladder is a list of bands, each spreading evenly sized orders over a\nbasis-point range around the opening price, encoded so that the app\ncomputes the same orders with the same integer arithmetic for preview\nand order selection. Prices are quote per base scaled by 1e9, independent\nof either mint's decimals.\n\nBuilt on pinocchio like ui-wrapper, with its default allocator since the\nentrypoint installs none. The trader holds only the rent minimum: the\nowner pays for market growth, and tests check that taking, flipping and\nsweeping against the ladder never charges the trader. Tests also cover\nToken-2022 bases, global dust in the way, bounded cancels on a full\nladder and that tokens sent straight to the trader go back to the owner\nwithout entering the snapshot.\n\n* Build, test and release the liquidity wrapper in CI\n\nBuilds liquidity_wrapper.so for the SBPF v3 checks and the ProgramTest\nartifacts, adds it to the verifiable build and release, and gives the\ncrate a test feature that forwards to manifest-dex/test. Without readelf\non PATH, assert-sbpf-v3.sh uses the pinned platform-tools' llvm-readelf.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* liquidity-wrapper: bounded, sweepable close; defrag and transfer fees\n\nClosePosition walked the whole book to find the seat's orders, so on a\ncrowded market the final close could exceed the compute limit and strand\nthe position's funds. It now takes the market indices of the orders to\ncancel, like CancelOrders, and costs what its list does. Since it cannot\ntell whether it was given every order, a closed position stays sweepable:\nCancelOrders and ClosePosition still work on it, and a later close adds\nwhat it withdraws to the closing snapshot, keeping its time and price.\nPlaceOrders stays refused once closing began.\n\nPlaceOrders claims the seat again if a Manifest defrag reclaimed it while\nempty, and close treats a reclaimed seat as holding nothing. PlaceOrders\nrefuses Token-2022 mints with a transfer fee config (ERROR_TRANSFER_FEE).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* liquidity-wrapper: enforce nearest-first, check token accounts at the edges\n\nAddress review findings:\n\n- PlaceOrders refuses a batch after which an order is out while a nearer\n  one of its side is not (ERROR_NOT_NEAREST_FIRST), and places each batch\n  nearest the opening price first. A filled order flips by its spread to\n  between the position's outermost bid and ask, so later orders, all\n  farther out, never trade with the position's own flipped orders.\n- CreatePosition takes the base and quote mints and refuses a Token-2022\n  mint with a transfer fee config before anything is paid for. Token-2022\n  adds no extension after initialisation, so PlaceOrders no longer checks.\n- ClosePosition needs a trader token account only on a side where the seat\n  holds something, so a sweep need not recreate both.\n- Owner and trader token accounts are unpacked and checked for token\n  program, mint and owner instead of read at raw offsets.\n- The seat is read by the index already looked up; Ladder::parse returns\n  the order count instead of a second pass; withdraw_all returns nothing.\n- assert-sbpf-v3.sh takes readelf or llvm-readelf from PATH again before\n  falling back to the pinned platform-tools.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* liquidity-wrapper: Manifest-format prices, stricter mints, review fixes\n\n- Prices are a u32 mantissa and i8 exponent, Manifest's own format, in\n  the position snapshots and instruction data; cheap tokens keep their\n  digits instead of rounding to price_e9. Header stays 144 bytes,\n  discriminant mfxposn3.\n- CreatePosition refuses mints with a transfer fee, a transfer hook\n  program, frozen-by-default accounts or non-transferable tokens;\n  tokenised stocks (empty hook, permanent delegate, scaled UI amount,\n  pausable) still work.\n- The placed count comes from the bitmap; the header field is reserved.\n- Rent is read once per CreatePosition; withdraw_all reads each balance\n  once; level arithmetic gives up digits instead of failing on very low\n  prices.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* liquidity-wrapper: u32 unix seconds for position times\n\ncreated_at and closed_at are u32, as is created_at in CreatePosition's\ndata and the position address seed; the header shrinks to 136 bytes,\ndiscriminant mfxposn4. The closing time saturates past 2106 rather than\nfail the close.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* liquidity-wrapper: one min price exponent, review comments\n\n- The size-scaling bound and Manifest's smallest price exponent are one\n  constant, MIN_PRICE_EXP; the mantissa loop no longer checks an\n  exponent that cannot be below it.\n- check_mint documents that Pausable and PermanentDelegate mints pass, so\n  a position on one trusts its issuer.\n- seat_balance says why it looks the seat up again after cancelling.\n- TODO to use manifest's expand_market_instruction once it takes a\n  block count.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* liquidity-wrapper: shaped bands, shank instructions, TypeScript client\n\n- A band carries a reverse spread and a size for its lowest and for its\n  highest level, and the levels between run in a straight line between\n  them, rounded towards the low end. Sizes can taper and spreads widen\n  away from the price; a flat band gives both ends the same. A band is\n  26 bytes, up from 16, so CreatePosition grows 10 bytes a band and a\n  creation alone in its transaction holds 31 bands. A zero spread at\n  either end is refused. The ladder version stays 2.\n- PositionInstruction derives ShankInstruction and TryFromPrimitive and\n  lists its accounts as #[account] attributes, as the other programs do.\n  generateIdl.js generates liquidity_wrapper.json from it; the\n  instruction data is raw bytes, so the IDL carries no args.\n- POSITION_DISCRIMINANT is mfxposn0, with a comment on how it is made:\n  the tag \"mfxposn\" and a layout version digit. Nothing is live yet, so\n  the digit starts over.\n- PlaceOrders and ClosePosition check an owner token account only when\n  tokens move through it, so an owner needs none on a side that neither\n  pays nor is paid. Closing an empty position no longer looks at the\n  owner token accounts it names.\n- client/ts gains a hand-written client: addresses, the four\n  instructions, ladder encoding and a Position reader. It refuses\n  ladders and order counts the program would refuse, and sorts and\n  deduplicates the market indices of a close or cancel.\n\nmanifest-app's lib/spreads/ladder.ts mirrors the ladder encoding and\narithmetic and has to follow.\n\n* liquidity-wrapper: place up to 121 orders, refuse closable mints\n\nPlaceOrders used to send its orders to Manifest in a single batch update.\nManifest reports each order back in its return data, which is capped at\n1 KiB, so one PlaceOrders could carry at most 85 orders. It now fills a\nbatch of 85 (MAX_ORDERS_PER_BATCH) and puts any further orders in a\nsecond batch. It checks each batch's return data right after that batch,\nbefore the next call overwrites it.\n\nThe limit is now the 10 KiB a market may grow by in one instruction:\n128 blocks, less Manifest's 5 spare blocks and 2 for a seat claim, so\nMAX_ORDERS_PER_PLACE = 121. The market is still grown once, before any\nbatch. Orders are sorted nearest-first before they are split, so that\norder holds across batches. Manifest charges its 5,000-lamport fee per\nbatch, so 85 orders or fewer still pay it once. Placing 121 orders costs\nabout 636k CU on a fresh book, and the client chooses how many to send\nto fit its compute budget.\n\nCreatePosition now also refuses a Token-2022 mint with a close authority.\nOnce the supply is gone (a permanent delegate can burn every holder's\nbalance), such a mint can be closed and re-created at the same address\nwith a transfer fee or hook. Tokenised stock mints carry no close\nauthority.\n\nTests: place a full 121 orders into a reclaimed seat, which uses the\nwhole growth limit; assert the compute cost of a full placement; add a\nclosable mint to the refused mints. The TypeScript client's\nMAX_ORDERS_PER_PLACE is now 121.\n\n* liquidity-wrapper: ignore the closing price once recorded; new program id\n\nCancelOrders and ClosePosition used to reject an unset or out-of-range\nclosing price on every call. They did so even after an earlier call had\nrecorded the price and the new one would be ignored, so a sweep after\nthe close could not send a zero placeholder. The price is now checked\nonly when it is recorded: the first CancelOrders or ClosePosition still\nneeds a set, in-range price, and later calls may send zero.\n\nPrice::read is split into read_unchecked and checked. closing_data reads\nthe price unchecked, and closing_price checks it only when nothing is\nrecorded yet. The instruction docs say a recorded price makes the sent\none ignored.\n\nThe program id is now LmNFSyRwGNzN8VxzoUXkFr8zr6qDjDJQjGqz9krEEFT,\nahead of deployment, and the IDL and TypeScript client use it too.\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T12:04:18+01:00",
+          "tree_id": "82b196708d2cd0a114d0c324b9a408315ed4ae05",
+          "url": "https://github.com/Bonasa-Tech/manifest/commit/bf5171cf916b6f941f666e4c659171365f039ded"
+        },
+        "date": 1796296349682,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "PHX_50",
+            "value": 6748,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_95",
+            "value": 8819,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_99",
+            "value": 10866,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_50",
+            "value": 1133,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_95",
+            "value": 1589,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_99",
+            "value": 2393,
             "range": "",
             "unit": "CU",
             "extra": ""
