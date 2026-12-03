@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795550210071,
+  "lastUpdate": 1796270033947,
   "repoUrl": "https://github.com/Bonasa-Tech/manifest",
   "entries": {
     "CU Benchmark": [
@@ -15796,6 +15796,72 @@ window.BENCHMARK_DATA = {
           {
             "name": "MFX_95",
             "value": 1590,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_99",
+            "value": 2388,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "cyrbritt@gmail.com",
+            "name": "Britt Cyr",
+            "username": "brittcyr"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "21f1b86e5f4a68a7409b4e6e021dcb441e5bafd3",
+          "message": "Replenish swap free block on reverse fills and debit taker before maker (#803)\n\n- In process_swap_core, expand the market by one block after matching and seat release if a seated swap partially fills a reverse order and consumes the last free block, instead of failing with InvalidFreeList.\n- In Market::place_order_on_side, decrease the taker balance before increasing the maker balance to match market_helpers::AddSingleOrderCtx::place_single_order, preventing zero-counter-balance self-trades and pre-debit overflow.\n- Add unit and SBF integration regression tests for both fixes.",
+          "timestamp": "2026-12-02T22:45:43-05:00",
+          "tree_id": "fbf96c93fe404bfaefd7a72b70b25bc8c7bfe1e8",
+          "url": "https://github.com/Bonasa-Tech/manifest/commit/21f1b86e5f4a68a7409b4e6e021dcb441e5bafd3"
+        },
+        "date": 1796270032418,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "PHX_50",
+            "value": 6748,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_95",
+            "value": 8819,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_99",
+            "value": 10866,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_50",
+            "value": 1132,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_95",
+            "value": 1585,
             "range": "",
             "unit": "CU",
             "extra": ""
