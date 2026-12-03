@@ -1711,6 +1711,64 @@ mod place_order_equivalence_tests {
         let (_, maker_quote) = market.get_trader_balance(&maker_pk);
         assert_eq!(maker_quote.as_u64(), 1_000_000_000_000);
     }
+
+    /// A trader with zero withdrawable counter-asset balance must not be able
+    /// to self-trade against their own resting order by crediting the maker
+    /// leg before debiting the taker leg. Both production and the verification
+    /// model must reject with InsufficientFunds.
+    #[test]
+    fn test_equivalence_zero_balance_self_trade_rejected() {
+        for resting_is_bid in [true, false] {
+            let market_key: Pubkey = Pubkey::new_unique();
+            let mint_authority: Pubkey = Pubkey::new_unique();
+            let fixed: MarketFixed = create_empty_market(
+                "So11111111111111111111111111111111111111112",
+                "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                9,
+                6,
+                &mint_authority,
+                &market_key,
+            );
+            let mut market: MarketValue = MarketValue {
+                fixed,
+                dynamic: vec![0; MARKET_BLOCK_SIZE * 8],
+            };
+            market.market_expand_n(8).unwrap();
+
+            let trader_pk: Pubkey = Pubkey::new_unique();
+            market.claim_seat(&trader_pk).unwrap();
+            let trader_index: DataIndex = market.get_trader_index(&trader_pk);
+            // Fund only the asset backing the resting order; counter-asset is 0.
+            market.deposit(trader_index, 100, !resting_is_bid).unwrap();
+            place(
+                &mut market,
+                trader_index,
+                100,
+                1.0,
+                resting_is_bid,
+                OrderType::Limit,
+                NO_EXPIRATION_LAST_VALID_SLOT,
+                NOW_SLOT,
+            )
+            .unwrap();
+            assert_eq!(
+                market.get_trader_balance(&trader_pk),
+                (BaseAtoms::ZERO, QuoteAtoms::ZERO)
+            );
+
+            let result = place_exact_checked(
+                &mut market,
+                trader_index,
+                100,
+                1,
+                0,
+                !resting_is_bid,
+                OrderType::ImmediateOrCancel,
+                NO_EXPIRATION_LAST_VALID_SLOT,
+            );
+            assert_eq!(result.err(), Some(ProgramError::InsufficientFunds));
+        }
+    }
 }
 
 /// Overflow behavior of the reverse-bid coalesce sizing: growth beyond the

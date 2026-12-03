@@ -1438,6 +1438,22 @@ impl<
                 )?;
             }
 
+            // Decrease taker before increasing maker so self-trades require
+            // the taker's counter-asset balance upfront and cannot overflow
+            // withdrawable balances before the debit. Matches
+            // `market_helpers::AddSingleOrderCtx::place_single_order`.
+            update_balance(
+                fixed,
+                dynamic,
+                trader_index,
+                !is_bid,
+                false,
+                if is_bid {
+                    quote_atoms_traded.into()
+                } else {
+                    base_atoms_traded.into()
+                },
+            )?;
             // Increase maker from the matched amount in the trade.
             update_balance(
                 fixed,
@@ -1445,19 +1461,6 @@ impl<
                 maker_trader_index,
                 !is_bid,
                 true,
-                if is_bid {
-                    quote_atoms_traded.into()
-                } else {
-                    base_atoms_traded.into()
-                },
-            )?;
-            // Decrease taker
-            update_balance(
-                fixed,
-                dynamic,
-                trader_index,
-                !is_bid,
-                false,
                 if is_bid {
                     quote_atoms_traded.into()
                 } else {
