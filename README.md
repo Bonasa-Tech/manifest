@@ -1,23 +1,56 @@
-# ![Logo](assets/manifest-wide.png)
+<p align="center">
+  <img src="assets/manifest-wordmark.svg" alt="Manifest" width="560">
+</p>
 
-*The Unlimited Orderbook*
+<h3 align="center">The Spot CLOB on Solana.</h3>
 
+<p align="center">
+  <a href="https://manifest.trade">Launch App</a> ·
+  <a href="https://manifest.trade/about">About</a> ·
+  <a href="https://bonasa-tech.github.io/manifest">Docs</a> ·
+  <a href="https://manifest.trade/whitepaper.pdf">Whitepaper</a> ·
+  <a href="https://www.npmjs.com/package/@bonasa-tech/manifest-sdk">TypeScript SDK</a>
+</p>
 
-[![codecov](https://codecov.io/gh/CKS-Systems/manifest/graph/badge.svg?token=PJ3Y2BVMM8)](https://codecov.io/gh/CKS-Systems/manifest)
-[![Code Review - Rust](https://github.com/Bonasa-Tech/manifest/actions/workflows/ci-code-review-rust.yml/badge.svg)](https://github.com/Bonasa-Tech/manifest/actions/workflows/ci-code-review-rust.yml)
-[![Code Review - Typescript](https://github.com/Bonasa-Tech/manifest/actions/workflows/ci-code-review-ts.yml/badge.svg)](https://github.com/Bonasa-Tech/manifest/actions/workflows/ci-code-review-ts.yml)
+<p align="center">
+  <a href="https://codecov.io/gh/CKS-Systems/manifest"><img src="https://codecov.io/gh/CKS-Systems/manifest/graph/badge.svg?token=PJ3Y2BVMM8" alt="codecov"></a>
+  <a href="https://github.com/Bonasa-Tech/manifest/actions/workflows/ci-code-review-rust.yml"><img src="https://github.com/Bonasa-Tech/manifest/actions/workflows/ci-code-review-rust.yml/badge.svg" alt="Code Review - Rust"></a>
+  <a href="https://github.com/Bonasa-Tech/manifest/actions/workflows/ci-code-review-ts.yml"><img src="https://github.com/Bonasa-Tech/manifest/actions/workflows/ci-code-review-ts.yml/badge.svg" alt="Code Review - Typescript"></a>
+</p>
 
-Manifest is the next generation liquidity primitive on Solana.
-No more permissioned markets.
-No more trading fees.
-No more expensive rent to start a market.
-Capital efficiency built-in.
-Maximal freedom to exchange risk.
-Trade everything for nothing.
+<p align="center">
+  Program&nbsp;ID&nbsp;&nbsp;<code>MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms</code>
+</p>
+
+Manifest is a permissionless, formally verified central limit orderbook on
+Solana with zero maker and taker fees. Funds stay in program-owned vaults and
+settle on-chain, the full orderbook lives in a single account that any program
+can read or CPI into, and anyone can list a market by supplying the two mints.
+
+The core program has been live on mainnet since September 2024 and has settled
+roughly $50B in cumulative volume as of December 2026.
+
+|  |  |
+|--|--|
+| Venue | Central limit orderbook |
+| Network | Solana mainnet |
+| Trading fees | 0.00% maker / taker |
+| Orders | Limit · Global · Reverse |
+| Market listing | Permissionless, account rent only |
+| Custody | Non-custodial · On-chain settlement |
+| Security | Formally verified (Certora, Harmonic Aristotle) · STRIDE reviewed |
+| Source | Open source · GPL-3.0 |
+
+## Program IDs
+
+| Program | Mainnet address |
+|--|--|
+| Manifest (core) | [`MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms`](https://solscan.io/account/MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms) |
+| Wrapper | [`wMNFSTkir3HgyZTsB7uqu3i7FA73grFCptPXgrZjksL`](https://solscan.io/account/wMNFSTkir3HgyZTsB7uqu3i7FA73grFCptPXgrZjksL) |
 
 ## Whitepaper
 
-Read [The Orderbook Manifesto](https://manifest.trade/whitepaper.pdf)
+Read [The Orderbook Manifesto](https://manifest.trade/whitepaper.pdf).
 
 ## Comparison
 
@@ -31,35 +64,32 @@ Read [The Orderbook Manifesto](https://manifest.trade/whitepaper.pdf)
 | License|GPL |Business |GPL|
 | Read optimized| Yes | No | Yes |
 | Swap accounts| 16 | 8 | 8 |
-| [CU](https://bonasa-tech.github.io/manifest/dev/bench/) | :white_check_mark: | :white_check_mark: | :white_check_mark: :white_check_mark: |
+| [CU](https://bonasa-tech.github.io/manifest/dev/bench/) | ✅ | ✅ | ✅ ✅ |
 | Token 22                                                | No                 | No                 | Yes                                   |
 | Composable wrapper                                      | No                 | No                 | Yes                                   |
 | Capital Efficient                                       | No                 | No                 | Yes                                   |
 
-### Details:
+### Details
 
-- Cranks were originally used in serum to address the need for solana programs to identify all accounts before landing on chain. This has become obsolete now that orderbooks pack all data into a predictable account.
-- No trading fees forever on Manifest.
-- Lot sizes restrict expressable prices. This meaningfully matters to orderflow through routers that have non-standard sizes. Manifest reduces the min trade size to atomic and increases the the range of expressable prices to cover all that are needed.
-- Anchor is great for starting on Solana, but more advanced programs should not take the compute tradeoff for the convenience.
-- Rent is a critical cost savings for Manifest. This enables smaller value tokens with less volume to still have orderbooks.
-- Manifest aims to be freedom maximizing, so is its open source GPL-3.0 License.
-- Open orders separation was a necessary feature for margin trading. Read locks to get the open orders for a trader are frequent on a margin exchange. The default wrapper implementation of Manifest allows a margin exchange to read lock an account without significant contention and land its transactions more often.
-- Number of accounts for a swap is a limiter for some routers. Manifest swaps that do not use global orders achieve the theoretical minimum number of accounts.
-- CU is a major cost for market makers. Benchmarking demonstrates higher percentile CU improvements, significantly lessening the cost to actively trade.
-- Token 22 is the new version of token program. While it is not useful for defi and will make orderbooks less efficient, there are some notable tokens that will use it. Manifest only takes the performance hit to support token22 precisely when needed and moving token22 tokens, and only then.
-- A new core vs. wrapper program architecture enables greater composability for traders and exchange interfaces. Customize feature sets and distribution for any market requirement.
-- Capital efficient order type that allows market making on multiple markets while reusing capital across them.
+- Cranks were originally used in Serum because Solana programs had to identify every account before landing on chain. They are unnecessary once an orderbook packs all of its state into one predictable account.
+- No trading fees, permanently.
+- Lot sizes restrict expressible prices, which matters for order flow from routers that trade non-standard sizes. Manifest reduces the minimum trade size to one atom and widens the range of expressible prices to cover everything that is needed.
+- Anchor is a good starting point on Solana, but a program on the hot path of every trade should not pay its compute overhead.
+- Low creation rent means smaller tokens with less volume can still have an orderbook.
+- Licensed GPL-3.0.
+- The number of accounts in a swap is a limiting factor for some routers. Swaps that do not touch global orders use the theoretical minimum number of accounts.
+- CU is a major cost for market makers. [Benchmarks](https://bonasa-tech.github.io/manifest/dev/bench/) run on every change to main and show lower CU, especially at higher percentiles.
+- Token-2022 mints and extensions are supported. The extra cost of Token-2022 is only paid when a Token-2022 mint is actually being moved.
+- The core vs. wrapper split lets traders and exchange interfaces add their own features and distribution without changing the orderbook.
+- Global orders let one balance back quotes on many markets at once.
 
 ## Design Overview
 
 ### Data Structure
 
-The innovation that allows this next leap in onchain trading is the [`hypertree`](https://github.com/Bonasa-Tech/manifest/tree/main/lib). All data in the market account fits into graph nodes of the same size (80 bytes), which lets independent data structures grow without being fully initialized from the start by interleaving
+All market state lives in a single account built on the [`hypertree`](https://github.com/Bonasa-Tech/manifest/tree/main/lib) library. Every node in the market, whether a resting order, a claimed seat or a free block, is the same size (80 bytes), so independent data structures can interleave in one byte array without being sized up front.
 
-The market account holds all relevant information. It begins with a header that stores all of the fixed information for the market like BaseMint, QuoteMint. All variable data (RestingOrders and ClaimedSeats) are in the dynamic
-byte array after the header. There are 3 RedBlack trees for Bids, Asks,
-ClaimedSeats and 1 LinkedList for FreeListNodes, overlapping across each other. All are graphs where each vertex along with adjacency list fits in 80 bytes, allowing them to use the same blocks.
+The account begins with a 256-byte fixed header holding the market's static data (base and quote mints, vaults, tree roots, sequence number, and so on). Everything variable, meaning resting orders and claimed seats, lives in the dynamic region after the header. Three red-black trees (bids, asks, claimed seats) and one linked list (free blocks) share that region. Each vertex and its adjacency list fit in one 80-byte block, so any block can hold any node type.
 
 <pre>
 --------------------------------------------------------------------------------------------------------
@@ -69,19 +99,25 @@ ClaimedSeats and 1 LinkedList for FreeListNodes, overlapping across each other. 
 --------------------------------------------------------------------------------------------------------
 </pre>
 
+### Account Growth and Compute
+
+Markets are not allocated at a fixed maximum size. A new market account is only the header plus one free block, and the program keeps the invariant that at least one free block is always available. When an instruction consumes the last free block (`ClaimSeat`, `BatchUpdate`, or a `Swap` that rests a reverse order), it reallocates the account by another 80 bytes in the same instruction and charges the rent to the payer that needed the space. `Expand` exists separately for when the rent payer is not the transaction signer. Blocks freed by cancelled or filled orders go back on the free list and are reused before the account grows again.
+
+The result is that rent scales with what a market actually uses, and integrators never have to preallocate space or send separate instructions to grow a market. The program is written without Anchor and with zero-copy access to the account, and CU per instruction is [benchmarked in CI](https://bonasa-tech.github.io/manifest/dev/bench/) on every change to main.
+
 ### Core vs Wrapper
 
-Manifest implements the orderbook as an infrastructure layer primitive and creates the purest form of risk exchange possible. Other orderbooks get bogged down by special feature requests from trading teams that ultimately make the program bloated and confusing. Manifest strives to only include features that are absolutely necessary to be in the base layer. Anything that can be handled at layers above on the stack will not be done in manifest. This simplification makes formal verification of the program feasible.
+Manifest implements the orderbook as an infrastructure-layer primitive. Other orderbooks get bogged down by special feature requests from trading teams that make the program bloated and hard to reason about. Manifest only includes what has to live in the base layer; anything that can be handled higher up the stack is left out of the core program. Keeping the core this small is what makes formal verification of the program feasible.
 
-Manifest should be interacted with though a wrapper program. Features like ClientOrderId, FillOrKill, PostOnlySlide, adjusting orders for insufficient funds, can and should be in a separate program that does a CPI into Manifest. A reference implementation and deployment of a wrapper are provided, showing what can be done outside the core of an orderbook without needing to be in the orderbook itself.
+Traders and interfaces should interact with Manifest through a wrapper program. Features like ClientOrderId, FillOrKill, PostOnlySlide, and adjusting orders for insufficient funds belong in a separate program that CPIs into Manifest. A reference wrapper is deployed at `wMNFSTkir3HgyZTsB7uqu3i7FA73grFCptPXgrZjksL` and its source is in [programs/wrapper](programs/wrapper).
 
 ### Global Orders
 
-Global orders are a new type of order for trading on Solana. When resting orders across many markets, cost of capital can be expensive. This is the problem that global orders look to address. A global order is an order that does not lock the tokens to support the order on the market. The same tokens that would have supported an order on one market, can now support orders across many markets, with the tokens moved just in time as there is a fill.
+When resting orders across many markets, the cost of capital adds up. A global order does not lock tokens on the market it rests on. Its backing sits in a per-mint global account shared by every market that trades that mint, and the tokens are moved into the market just in time, when the order is filled. The same balance can back quotes on many markets at once.
 
 ### Reverse Orders
 
-Reverse orders are a special type of order available on Manifest designed to replicate the replacement mechanism inherent in Automated Market Makers (AMMs). These are limit orders that automatically switch sides when filled - buys convert to sells, and sells convert to buys using all the proceeds from the prior fill on the new order. These orders also allow configurable spreads, making them a more customizable version of AMMs. This enables users to have various fixed fees across a series of orders. By utilizing a series of reverse orders, users can fully replicate a concentrated liquidity AMM position. Orderbook liquidity providers benefit from reduced gas costs, as there’s no need to replace orders after they are filled. Therefore, reverse orders are permanent discretized liquidity directly on the orderbook. Similar to AMMs, reverse orders on Manifest make on-chain orderbook market making more accessible for everyone.
+Reverse orders replicate the replenishment behaviour of an AMM using limit orders. When a reverse order is filled, it flips to the opposite side at a configured spread, using the full proceeds of the fill: a filled buy becomes a sell, and a filled sell becomes a buy. A ladder of reverse orders can reproduce a concentrated-liquidity AMM position, with explicit control over price range, spread and size at each level. Because filled orders replace themselves, liquidity providers do not pay to re-post after every fill.
 
 ### Building
 
@@ -92,10 +128,6 @@ platform-tools version as CI and the CU benchmark.
 ```
 cargo build-sbf
 ```
-
-### Open Questions
-- Is tickless a good idea? This inverts time priority since it makes the most recent order able to provide negligible price improvement. This could disrupt behavior near mid and lead to unforeseen patterns.
-- Is global lock contention going to be a problem? Global provides capital efficiency that will be attractive to traders, but the extra lock contention for landing transactions, not only for placing a global, but also added to anyone who might match with it, may be problematic. There is a possibility that some markets may have restrictions on global usage to protect the land rates of normal traders.
 
 ## Testing
 
@@ -111,47 +143,74 @@ cargo test-sbf
 sh local-validator-test.sh
 ```
 
-## AI Skill
+## Security
 
-Use the in-repo Manifest skill scaffold for AI-agent workflows:
+Manifest's core program has been formally verified twice, with two independent
+tools, and has completed the Solana Foundation's STRIDE review. Beyond showing
+that funds cannot be lost, the proofs show that valid operations such as
+cancelling and withdrawing always succeed, so trading cannot be bricked.
 
-- [skills/manifest/SKILL.md](skills/manifest/SKILL.md)
+### Certora Prover
 
-## Resources
-### Client SDK
-  [NPM Package](https://www.npmjs.com/package/@bonasa-tech/manifest-sdk)
+[Report](https://www.manifest.trade/audit.pdf) (Nov 2024). 18 rules across four groups:
+
+| Group | Scope | Rules |
+|--|--|--|
+| No loss of funds | deposit, withdraw, place_order, swap, cancel, rest | 7 |
+| Instruction integrity | deposit, withdraw, batch_update, cancel | 4 |
+| Matching engine | order matching correctness | 1 |
+| Orderbook structure | red-black tree vs. reference implementation | 6 |
+
+The core invariant is that each market vault covers every seat balance plus
+everything reserved by resting orders, for both base and quote, with a separate
+invariant for the global vaults. [Certora_README](Certora_README.md) describes
+exactly what is verified and how to run it. The specs are in
+[programs/manifest/src/certora](programs/manifest/src/certora); some code is only
+compiled under the `certora` feature so that invariants can be checked at
+intermediate steps, not just at the end of an instruction. The prover runs in CI
+on every push to main and on pull requests that touch the core program.
+
+### Harmonic Aristotle (Lean)
+
+[Case study](https://www.harmonic.fun/aristotle/case-studies/manifest/). The
+latest run proved 39 properties against the unmodified Rust source at commit
+[`014add1`](https://github.com/Bonasa-Tech/manifest/commit/014add1f00ac3a49dfdd2a838b8617546ff05c31),
+covering:
+
+- Trading progress: swaps complete given liquidity, funding and in-range amounts.
+- Error classification: every swap error traces to request limits or the token program.
+- Orderbook integrity: red-black tree storage, insert, remove and search; bid arithmetic bounds.
+- Custody and recovery: balances stay backed, refunds cannot be repeated, cancel and withdraw always recover funds.
+- Cancellation authorization: hints are checked against the stored trader and sequence number.
+- Matching: price, quantity, expiration and order-policy rules.
+- Reverse orders: fit integer ranges and charge only the funded addition.
+- Quotes and rounding: quotes match execution, respect budgets and stop at the target.
+
+### STRIDE
+
+Manifest completed [STRIDE](https://stride.asymmetric.re/), the Solana
+Foundation's security review program run with Asymmetric Research, in Aug 2026.
+
+### Verifiable Builds
+
+The deployed program is built reproducibly from this repository with
+`solana-verify` (see [ci-verifiable-build.yml](.github/workflows/ci-verifiable-build.yml)),
+so anyone can check that the on-chain bytecode matches the public source.
+[Verified build on Solscan](https://solscan.io/account/MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms).
 
 ### Upgrade Authority
+
 The upgrade authority of the core program (`MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms`) is a
 [Squads multisig](https://app.squads.so/squads/CDFU8tEWsVU2ZMiek57Sgk3Huha2yBNcSHLAts3V3Cbf/home)
-with a threshold of 4 of 5 signers. The multisig account is
-`6o29zFofTxn8nM5o83JTY12G3cGgFy7mrtM2Cp3GQJXg` and its vault, which holds the upgrade authority, is
-`CDFU8tEWsVU2ZMiek57Sgk3Huha2yBNcSHLAts3V3Cbf`.
+with a threshold of 4 of 5 signers.
 
-### Audit
-[View Report](https://www.manifest.trade/audit.pdf)
+## Resources
 
-### Formal Verification
-Instructions for how to run formal verification are in [Certora_README](https://github.com/Bonasa-Tech/manifest/blob/main/Certora_README.md)
-
-From a high level, 4 sets of properties were formally verified
-
-- Red black tree properties. Red black tree verification on the core data structure, including the additional hypertree properties.
-- Loss of funds. Properties that show that all funds are accounted for and that there is no loss from any sequence of interactions with the program.
-- Availability. Properties that show that valid operations, like cancelling orders or withdrawing funds will always succeed.
-- Matching. Properties that go beyond loss of funds to show that not only does the exchange itself not lose funds overall, but the matching mechanism properly accounts for who the funds belong to.
-
-Verification is rerun against head every day using the certora prover. The rules
-mostly lie within the certora directory. There are some parts of the code that
-are only enabled with the certora feature, but that is so the verification can
-go beyond proving invariants at the end and do it on intermediate steps.
+- [Documentation](https://bonasa-tech.github.io/manifest)
+- [TypeScript SDK](https://www.npmjs.com/package/@bonasa-tech/manifest-sdk) (`@bonasa-tech/manifest-sdk`)
+- AI skill for agent workflows: [skills/manifest/SKILL.md](skills/manifest/SKILL.md)
+- [X](https://x.com/ManifestTrade) · [Telegram](https://t.me/manifest_trade) · [Linktree](https://linktr.ee/ManifestTrade)
 
 ### Tip Jar
-  B6dmr2UAn2wgjdm3T4N1Vjd8oPYRRTguByW7AEngkeL6
 
-### Debugging
-A fork of solana explorer with insruction decoding and fill log parsing has been made in
-[this repo](https://github.com/Bonasa-Tech/explorer/tree/master) which is hosted at
-[explorer.manifest.trade](https://explorer.manifest.trade/). Due to the lack of updates from anchor and hacky
-changes to get the explorer to handle parsing a non-anchor program, we are not
-currently going to try to backport our changes.
+`B6dmr2UAn2wgjdm3T4N1Vjd8oPYRRTguByW7AEngkeL6`
