@@ -1,6 +1,6 @@
 [package]
 name = "liquidity-wrapper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 repository = "https://github.com/Bonasa-Tech/manifest"
 description = "Runs a Manifest reverse-order ladder as a position with its own seat and records its opening and closing balances"

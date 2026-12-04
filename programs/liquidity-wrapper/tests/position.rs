@@ -7,8 +7,8 @@ use liquidity_wrapper::{
         ERROR_NOT_NEAREST_FIRST, ERROR_ORDER_CROSSED, ERROR_UNSUPPORTED_MINT, MAX_ORDERS_PER_PLACE,
     },
     state::{
-        get_position_address, get_trader_address, placed_bitmap_len, Ladder, Position, Price,
-        POSITION_DISCRIMINANT, POSITION_HEADER_SIZE,
+        get_position_address, get_trader_address, placed_bitmap_len, Ladder, LadderOrder, Position,
+        Price, BAND_FINE, BAND_TIGHT, POSITION_DISCRIMINANT, POSITION_HEADER_SIZE,
     },
 };
 use manifest::{
@@ -59,7 +59,7 @@ const WALLET_BASE: u64 = 100 * 100_000_000;
 const WALLET_QUOTE: u64 = 10_000 * 1_000_000;
 
 /// A flat band: lo_bp, hi_bp, levels, spread_e1, size in quote atoms.
-type BandSpec = (i16, i16, u16, u16, u64);
+type BandSpec = (i16, i16, u8, u16, u64);
 
 /// Ten bids from -5% to -0.1% at 5 bps (ReverseTight) and ten asks from
 /// +0.1% to +5% at 20 bps (Reverse), 10 quote tokens each.
@@ -79,20 +79,36 @@ fn ladder(bands: &[BandSpec]) -> Vec<u8> {
 
 /// lo_bp, hi_bp, levels, then the spread_e1 and the size in quote atoms of
 /// the lowest and of the highest level.
-type ShapedBandSpec = (i16, i16, u16, (u16, u16), (u64, u64));
+type ShapedBandSpec = (i16, i16, u8, (u16, u16), (u64, u64));
 
 fn shaped_ladder(bands: &[ShapedBandSpec]) -> Vec<u8> {
+    let flagless: Vec<_> = bands.iter().map(|&b| (b, 0)).collect();
+    encode(&flagless)
+}
+
+/// A ladder of bands with these flags.
+fn encode(bands: &[(ShapedBandSpec, u8)]) -> Vec<u8> {
     let mut b = vec![2, bands.len() as u8, 0, 0];
-    for &(lo, hi, levels, spread, size) in bands {
+    for &((lo, hi, levels, spread, size), flags) in bands {
         b.extend_from_slice(&lo.to_le_bytes());
         b.extend_from_slice(&hi.to_le_bytes());
-        b.extend_from_slice(&levels.to_le_bytes());
+        b.extend_from_slice(&[levels, flags]);
         b.extend_from_slice(&spread.0.to_le_bytes());
         b.extend_from_slice(&spread.1.to_le_bytes());
         b.extend_from_slice(&size.0.to_le_bytes());
         b.extend_from_slice(&size.1.to_le_bytes());
     }
     b
+}
+
+/// An order's spread in tenths of a basis point, as a band without flags
+/// gives it: ReverseTight in 1e-8 below 6.6 bps.
+fn spread_e1(o: &LadderOrder) -> u16 {
+    if o.order_type == OrderType::ReverseTight {
+        o.spread / 1000
+    } else {
+        o.spread
+    }
 }
 
 struct Fixture {
@@ -465,7 +481,13 @@ impl Fixture {
     }
 
     async fn open_ladder(&mut self, ladder: &[u8]) -> Opened {
-        let created_at = now(&mut self.ctx).await;
+        self.open_ladder_at(ladder, 0).await
+    }
+
+    /// A position created `later` seconds after now, so that one owner can
+    /// hold several on the market.
+    async fn open_ladder_at(&mut self, ladder: &[u8], later: u32) -> Opened {
+        let created_at = now(&mut self.ctx).await + later;
         let owner = self.owner.pubkey();
         let ix = create_position_instruction(
             &owner,
@@ -660,15 +682,15 @@ async fn placed_orders_match_the_ladder_and_take_exactly_what_they_lock() {
     let mut want: Vec<(bool, u64, u16, OrderType)> = expected
         .iter()
         .map(|o| {
-            if o.spread_e1 < 66 {
+            if spread_e1(o) < 66 {
                 (
                     o.is_bid,
                     o.base_atoms,
-                    o.spread_e1 * 1000,
+                    spread_e1(o) * 1000,
                     OrderType::ReverseTight,
                 )
             } else {
-                (o.is_bid, o.base_atoms, o.spread_e1, OrderType::Reverse)
+                (o.is_bid, o.base_atoms, spread_e1(o), OrderType::Reverse)
             }
         })
         .collect();
@@ -729,15 +751,15 @@ fn a_bands_size_and_spread_run_in_a_straight_line_between_its_ends() {
     // Level i of ten takes lo + (hi - lo) · i / 9, rounded towards lo.
     for i in 0..10usize {
         let (bid, ask) = (&orders[i], &orders[10 + i]);
-        assert_eq!(bid.spread_e1 as usize, 200 - 160 * i / 9);
-        assert_eq!(ask.spread_e1 as usize, 40 + 160 * i / 9);
+        assert_eq!(spread_e1(bid) as usize, 200 - 160 * i / 9);
+        assert_eq!(spread_e1(ask) as usize, 40 + 160 * i / 9);
         let step = 18_000_000 * i / 9;
         assert!((quote(i) - (2_000_000 + step) as f64).abs() < 1_000.0);
         assert!((quote(10 + i) - (20_000_000 - step) as f64).abs() < 1_000.0);
     }
     // Both ends are exact.
-    assert_eq!((orders[0].spread_e1, orders[9].spread_e1), (200, 40));
-    assert_eq!((orders[10].spread_e1, orders[19].spread_e1), (40, 200));
+    assert_eq!((spread_e1(&orders[0]), spread_e1(&orders[9])), (200, 40));
+    assert_eq!((spread_e1(&orders[10]), spread_e1(&orders[19])), (40, 200));
 
     // A band of one level takes the low end's values.
     let bytes = shaped_ladder(&[(10, 500, 1, (40, 200), (20_000_000, 2_000_000))]);
@@ -746,7 +768,7 @@ fn a_bands_size_and_spread_run_in_a_straight_line_between_its_ends() {
         .order(0, PRICE_E9, BASE_DECIMALS, QUOTE_DECIMALS)
         .unwrap()
         .unwrap();
-    assert_eq!(o.spread_e1, 40);
+    assert_eq!(spread_e1(&o), 40);
     let quote = o.base_atoms as f64 * o.price_mantissa as f64 * 10f64.powi(o.price_exponent as i32);
     assert!((quote - 20_000_000.0).abs() < 1_000.0);
 }
@@ -807,7 +829,7 @@ async fn one_creation_holds_sixty_two_orders_each_with_its_own_size_and_spread()
             .order(k, PRICE_E9, BASE_DECIMALS, QUOTE_DECIMALS)
             .unwrap()
             .unwrap();
-        assert_eq!(o.spread_e1, spread, "order {k}");
+        assert_eq!(spread_e1(&o), spread, "order {k}");
         let quote =
             o.base_atoms as f64 * o.price_mantissa as f64 * 10f64.powi(o.price_exponent as i32);
         assert!((quote - size as f64).abs() < 1_000.0, "order {k}: {o:?}");
@@ -840,15 +862,15 @@ async fn a_shaped_ladder_places_each_level_at_its_own_size_and_spread() {
         .iter()
         .map(|o| {
             // The spread crosses from ReverseTight to Reverse inside a band.
-            if o.spread_e1 < 66 {
+            if spread_e1(o) < 66 {
                 (
                     o.is_bid,
                     o.base_atoms,
-                    o.spread_e1 * 1000,
+                    spread_e1(o) * 1000,
                     OrderType::ReverseTight,
                 )
             } else {
-                (o.is_bid, o.base_atoms, o.spread_e1, OrderType::Reverse)
+                (o.is_bid, o.base_atoms, spread_e1(o), OrderType::Reverse)
             }
         })
         .collect();
@@ -1562,7 +1584,12 @@ async fn creation_checks_time_market_and_ladder() {
         ),
         (
             "too many",
-            create(&f.market, t, PRICE_E9, &ladder(&[(-500, -10, 1025, 50, 1)])),
+            create(
+                &f.market,
+                t,
+                PRICE_E9,
+                &ladder(&[(-500, -10, 205, 50, 1); 5]),
+            ),
         ),
         (
             "no spread at the low end",
@@ -1665,16 +1692,19 @@ const CANCEL_BITE: usize = 180;
 #[tokio::test]
 async fn full_ladder_closes_after_bounded_cancels() {
     let mut f = setup().await;
-    let o = f
-        .open(&[
-            (-5000, -10, 512, 50, 1_000_000),
-            (10, 5000, 512, 200, 1_000_000),
-        ])
-        .await;
-    let sequence = nearest_first(&[
-        (-5000, -10, 512, 50, 1_000_000),
-        (10, 5000, 512, 200, 1_000_000),
-    ]);
+    // 1024 orders: four bands of 128 a side, from -50% to -0.1% and from
+    // +0.1% to +50%.
+    let edges = [10, 1257, 2505, 3752, 5000];
+    let bands: Vec<BandSpec> = (0..4)
+        .flat_map(|j| {
+            [
+                (-edges[j + 1], -edges[j], 128, 50, 1_000_000),
+                (edges[j], edges[j + 1], 128, 200, 1_000_000),
+            ]
+        })
+        .collect();
+    let o = f.open(&bands).await;
+    let sequence = nearest_first(&bands);
     for chunk in sequence.chunks(MAX_ORDERS_PER_PLACE) {
         f.place(&o, chunk).await.unwrap();
     }
@@ -2353,4 +2383,144 @@ async fn mints_the_position_cannot_trade_are_refused() {
         let err = send(&mut f.ctx, &[ix], &[]).await.unwrap_err();
         assert!(format!("{err:?}").contains("InvalidArgument"), "{err:?}");
     }
+}
+
+// ─────────────── band flags ───────────────
+
+fn orders_at(bytes: &[u8], opening: Price) -> Vec<Option<LadderOrder>> {
+    let (l, total) = Ladder::parse(bytes).unwrap();
+    (0..total)
+        .map(|k| l.order(k, opening, BASE_DECIMALS, QUOTE_DECIMALS).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_ladder_without_flags_is_the_bytes_it_was_with_a_u16_level_count() {
+    // As clients encoded bands before there were flags.
+    let mut old = vec![2, SHAPED.len() as u8, 0, 0];
+    for &(lo, hi, levels, spread, size) in SHAPED {
+        old.extend_from_slice(&lo.to_le_bytes());
+        old.extend_from_slice(&hi.to_le_bytes());
+        old.extend_from_slice(&(levels as u16).to_le_bytes());
+        old.extend_from_slice(&spread.0.to_le_bytes());
+        old.extend_from_slice(&spread.1.to_le_bytes());
+        old.extend_from_slice(&size.0.to_le_bytes());
+        old.extend_from_slice(&size.1.to_le_bytes());
+    }
+    assert_eq!(old, shaped_ladder(SHAPED));
+    // And it places as it did: ReverseTight in 1e-8 below 6.6 bps, Reverse
+    // in tenths of a basis point from there.
+    let orders = orders_at(&old, PRICE_E9);
+    let (near_bid, far_bid) = (orders[9].unwrap(), orders[0].unwrap());
+    assert_eq!(
+        (near_bid.order_type, near_bid.spread),
+        (OrderType::ReverseTight, 40_000)
+    );
+    assert_eq!(
+        (far_bid.order_type, far_bid.spread),
+        (OrderType::Reverse, 200)
+    );
+}
+
+#[test]
+fn fine_edges_count_in_hundredths_of_a_basis_point() {
+    // -100 bps to -1 bp either way.
+    let coarse = encode(&[((-100, -1, 10, (50, 50), (1_000_000, 1_000_000)), 0)]);
+    let fine = encode(&[(
+        (-10_000, -100, 10, (50, 50), (1_000_000, 1_000_000)),
+        BAND_FINE,
+    )]);
+    assert_eq!(orders_at(&coarse, PRICE_E9), orders_at(&fine, PRICE_E9));
+    // A grid 0.25 bps apart from +0.25 bps: levels at 0.375, 0.625, … bps.
+    let grid = encode(&[((25, 275, 10, (50, 50), (1_000_000, 1_000_000)), BAND_FINE)]);
+    for (i, o) in orders_at(&grid, PRICE_E9).iter().enumerate() {
+        assert_eq!(o.unwrap().distance_e8, 2_500 + 1_250 * (2 * i as u64 + 1));
+    }
+}
+
+#[tokio::test]
+async fn a_tight_band_places_spreads_below_a_tenth_of_a_basis_point() {
+    let mut f = setup().await;
+    // 0.05 bps nearest the price to 6 bps farthest, in 1e-8.
+    let bytes = encode(&[
+        (
+            (-500, -10, 10, (60_000, 500), (10_000_000, 10_000_000)),
+            BAND_TIGHT,
+        ),
+        (
+            (10, 500, 10, (500, 60_000), (10_000_000, 10_000_000)),
+            BAND_TIGHT,
+        ),
+    ]);
+    let orders = orders_at(&bytes, PRICE_E9);
+    for (i, o) in orders.iter().enumerate() {
+        let o = o.unwrap();
+        let level = i % 10;
+        let want = if i < 10 {
+            60_000 - 59_500 * level / 9
+        } else {
+            500 + 59_500 * level / 9
+        };
+        assert_eq!(
+            (o.order_type, o.spread as usize),
+            (OrderType::ReverseTight, want)
+        );
+    }
+    let o = f.open_ladder(&bytes).await;
+    f.place(&o, &nearest_first_of(&bytes)).await.unwrap();
+    let mut got: Vec<_> = orders_of(&mut f, &o.trader)
+        .await
+        .iter()
+        .map(|r| (r.get_order_type(), r.get_reverse_spread()))
+        .collect();
+    let mut want: Vec<_> = orders
+        .iter()
+        .map(|o| (o.unwrap().order_type, o.unwrap().spread))
+        .collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[tokio::test]
+async fn creation_checks_flags() {
+    let mut f = setup().await;
+    let t = now(&mut f.ctx).await;
+    let owner = f.owner.pubkey();
+    let (base_mint, quote_mint) = (f.base_mint, f.quote_mint);
+    let create = |ladder: &[u8]| {
+        create_position_instruction(
+            &owner,
+            &f.market,
+            &base_mint,
+            &quote_mint,
+            t,
+            PRICE_E9,
+            ladder,
+        )
+    };
+    let band = (-500, -10, 10, (50, 50), (1_000_000, 1_000_000));
+    let flagged = |flags: u8| encode(&[(band, flags)]);
+    let mut header_byte_2 = ladder(BANDS);
+    header_byte_2[2] = 1;
+    let mut header_byte_3 = ladder(BANDS);
+    header_byte_3[3] = 1;
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("unknown band flag", flagged(4)),
+        ("reserved header byte 2", header_byte_2),
+        ("reserved header byte 3", header_byte_3),
+        (
+            "tight band without spread",
+            encode(&[((-500, -10, 10, (0, 50), (1, 1)), BAND_TIGHT)]),
+        ),
+    ];
+    for (name, bytes) in cases {
+        assert!(
+            send(&mut f.ctx, &[create(&bytes)], &[]).await.is_err(),
+            "{name}"
+        );
+    }
+    // Both flags together are taken.
+    let ok = flagged(BAND_TIGHT | BAND_FINE);
+    send(&mut f.ctx, &[create(&ok)], &[]).await.unwrap();
 }

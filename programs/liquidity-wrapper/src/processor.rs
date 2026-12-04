@@ -7,7 +7,7 @@ use manifest::{
     },
     quantities::WrapperU64,
     state::{
-        claimed_seat::ClaimedSeat, MarketFixed, MarketRef, OrderType, RestingOrder,
+        claimed_seat::ClaimedSeat, MarketFixed, MarketRef, RestingOrder,
         ADVANCED_ORDER_FEE_LAMPORTS, MARKET_BLOCK_SIZE,
     },
     utils::create_account,
@@ -61,11 +61,6 @@ pub const MAX_ORDERS_PER_BATCH: usize = (MAX_RETURN_DATA - 4) / 12;
 /// The client picks how many to send, up to this, to fit its compute budget;
 /// a transaction can carry several PlaceOrders.
 pub const MAX_ORDERS_PER_PLACE: usize = MAX_PERMITTED_DATA_INCREASE / MARKET_BLOCK_SIZE - 5 - 2;
-
-/// Below this many tenths of a basis point a reverse order is ReverseTight,
-/// whose spread counts in 1e-8 instead of 1e-5 (and so tops out at 6.5535
-/// bps); the app picks the order type the same way.
-const REVERSE_TIGHT_BELOW_E1: u16 = 66;
 
 /// Share of its size, in percent, every placed order must still rest with.
 /// Reverse orders take what they cross; an order that traded more than 1%
@@ -876,19 +871,14 @@ pub(crate) fn process_place_orders(
         let params: Vec<PlaceOrderParams> = batch
             .iter()
             .map(|o| {
-                let (order_type, spread) = if o.spread_e1 < REVERSE_TIGHT_BELOW_E1 {
-                    (OrderType::ReverseTight, o.spread_e1 as u32 * 1000)
-                } else {
-                    (OrderType::Reverse, o.spread_e1 as u32)
-                };
                 // Reverse orders carry their spread where others carry an expiry.
                 PlaceOrderParams::new(
                     o.base_atoms,
                     o.price_mantissa,
                     o.price_exponent,
                     o.is_bid,
-                    order_type,
-                    spread,
+                    o.order_type,
+                    o.spread as u32,
                 )
             })
             .collect();

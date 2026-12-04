@@ -42,6 +42,12 @@ export const MAX_LADDER_BYTES = 1024;
  * into Manifest batches of up to 85; fewer may be needed to fit compute.
  */
 export const MAX_ORDERS_PER_PLACE = 121;
+/** Most orders one band may hold. */
+export const MAX_BAND_LEVELS = 255;
+/** Band flag: spreads in 1e-8, placed as ReverseTight. */
+export const BAND_TIGHT = 1;
+/** Band flag: edges in hundredths of a basis point. */
+export const BAND_FINE = 2;
 const LADDER_HEADER_BYTES = 4;
 const BAND_BYTES = 26;
 const PRICE_BYTES = 5;
@@ -65,26 +71,37 @@ export interface PositionPrice {
 }
 
 /**
- * One band of a ladder: `levels` orders spread evenly over [loBp, hiBp]
- * around the opening price. The reverse spread and the size each run in a
- * straight line from the band's lowest level to its highest; a flat band
- * gives both ends the same, see `flatBand`.
+ * One band of a ladder: `levels` orders spread evenly over [lo, hi] around
+ * the opening price. The reverse spread and the size each run in a straight
+ * line from the band's lowest level to its highest; a flat band gives both
+ * ends the same, see `flatBand`.
  *
  * To make sizes taper away from the price, a band of bids rises towards its
  * high end and a band of asks falls; to make spreads widen away from the
  * price, the other way round. Several bands give any other curve.
  */
 export interface LadderBand {
-  /** Lower edge in basis points from the opening price (i16, above -10000). */
-  loBp: number;
-  /** Upper edge in basis points from the opening price (i16, above loBp). */
-  hiBp: number;
-  /** Number of orders in the band (u16, nonzero). */
+  /**
+   * Lower edge from the opening price (i16): basis points, or hundredths of one
+   * when `fine`. Above -100%.
+   */
+  lo: number;
+  /** Upper edge from the opening price, in the same unit (i16, above lo). */
+  hi: number;
+  /** Number of orders in the band (u8, nonzero). */
   levels: number;
-  /** Reverse spread of the lowest level, in tenths of a basis point (u16, nonzero). */
-  spreadLoE1: number;
-  /** Reverse spread of the highest level, in tenths of a basis point (u16, nonzero). */
-  spreadHiE1: number;
+  /**
+   * Spreads in 1e-8 (up to 6.5535 bps), placed as ReverseTight. Otherwise
+   * in tenths of a basis point, placed as ReverseTight below 6.6 bps and as
+   * Reverse from there.
+   */
+  tight: boolean;
+  /** Edges in hundredths of a basis point (up to ±327.67 bps). */
+  fine: boolean;
+  /** Reverse spread of the lowest level (u16, nonzero), see `tight`. */
+  spreadLo: number;
+  /** Reverse spread of the highest level (u16, nonzero), see `tight`. */
+  spreadHi: number;
   /** Size of the lowest level's order in quote atoms. */
   sizeLoQuoteAtoms: bigint;
   /** Size of the highest level's order in quote atoms. */
@@ -93,32 +110,36 @@ export interface LadderBand {
 
 /** A band whose orders all have the same spread and the same size. */
 export function flatBand(band: {
-  loBp: number;
-  hiBp: number;
+  lo: number;
+  hi: number;
   levels: number;
-  spreadE1: number;
+  spread: number;
   sizeQuoteAtoms: bigint;
+  tight?: boolean;
+  fine?: boolean;
 }): LadderBand {
   return {
-    loBp: band.loBp,
-    hiBp: band.hiBp,
+    lo: band.lo,
+    hi: band.hi,
     levels: band.levels,
-    spreadLoE1: band.spreadE1,
-    spreadHiE1: band.spreadE1,
+    tight: band.tight ?? false,
+    fine: band.fine ?? false,
+    spreadLo: band.spread,
+    spreadHi: band.spread,
     sizeLoQuoteAtoms: band.sizeQuoteAtoms,
     sizeHiQuoteAtoms: band.sizeQuoteAtoms,
   };
 }
 
 /**
- * The reverse spread (tenths of a basis point) and size (quote atoms) of
- * level `level` of a band, counted from its low edge, with the program's
- * integer arithmetic.
+ * The reverse spread (in the band's unit, see `LadderBand.tight`) and size
+ * (quote atoms) of level `level` of a band, counted from its low edge, with
+ * the program's integer arithmetic.
  */
 export function bandLevelShape(
   band: LadderBand,
   level: number,
-): { spreadE1: number; sizeQuoteAtoms: bigint } {
+): { spread: number; sizeQuoteAtoms: bigint } {
   const lerp = (lo: bigint, hi: bigint): bigint => {
     if (band.levels <= 1) {
       return lo;
@@ -129,7 +150,7 @@ export function bandLevelShape(
       : lo - ((lo - hi) * BigInt(level)) / last;
   };
   return {
-    spreadE1: Number(lerp(BigInt(band.spreadLoE1), BigInt(band.spreadHiE1))),
+    spread: Number(lerp(BigInt(band.spreadLo), BigInt(band.spreadHi))),
     sizeQuoteAtoms: lerp(band.sizeLoQuoteAtoms, band.sizeHiQuoteAtoms),
   };
 }
@@ -216,12 +237,15 @@ export function encodeLadder(bands: LadderBand[]): Buffer {
   }
   let totalOrders = 0;
   bands.forEach((band, i) => {
+    const edgeE8 = band.fine ? 100 : 10_000;
     if (
+      !Number.isInteger(band.levels) ||
       band.levels <= 0 ||
-      band.hiBp <= band.loBp ||
-      band.loBp <= -10_000 ||
-      band.spreadLoE1 <= 0 ||
-      band.spreadHiE1 <= 0
+      band.levels > MAX_BAND_LEVELS ||
+      band.hi <= band.lo ||
+      band.lo * edgeE8 <= -100_000_000 ||
+      band.spreadLo <= 0 ||
+      band.spreadHi <= 0
     ) {
       throw new Error(`Band ${i} is not one the program accepts`);
     }
@@ -235,11 +259,15 @@ export function encodeLadder(bands: LadderBand[]): Buffer {
   out.writeUInt8(bands.length, 1);
   bands.forEach((band, i) => {
     const offset = LADDER_HEADER_BYTES + i * BAND_BYTES;
-    out.writeInt16LE(band.loBp, offset);
-    out.writeInt16LE(band.hiBp, offset + 2);
-    out.writeUInt16LE(band.levels, offset + 4);
-    out.writeUInt16LE(band.spreadLoE1, offset + 6);
-    out.writeUInt16LE(band.spreadHiE1, offset + 8);
+    out.writeInt16LE(band.lo, offset);
+    out.writeInt16LE(band.hi, offset + 2);
+    out.writeUInt8(band.levels, offset + 4);
+    out.writeUInt8(
+      (band.tight ? BAND_TIGHT : 0) | (band.fine ? BAND_FINE : 0),
+      offset + 5,
+    );
+    out.writeUInt16LE(band.spreadLo, offset + 6);
+    out.writeUInt16LE(band.spreadHi, offset + 8);
     out.writeBigUInt64LE(band.sizeLoQuoteAtoms, offset + 10);
     out.writeBigUInt64LE(band.sizeHiQuoteAtoms, offset + 18);
   });
@@ -250,6 +278,9 @@ export function decodeLadder(data: Buffer): LadderBand[] {
   if (data.length < LADDER_HEADER_BYTES || data[0] !== LADDER_VERSION) {
     throw new Error('Unsupported ladder version');
   }
+  if (data[2] !== 0 || data[3] !== 0) {
+    throw new Error('Unsupported ladder header');
+  }
   const bandCount = data[1];
   if (data.length !== LADDER_HEADER_BYTES + bandCount * BAND_BYTES) {
     throw new Error('Ladder length does not match its band count');
@@ -257,12 +288,18 @@ export function decodeLadder(data: Buffer): LadderBand[] {
   const bands: LadderBand[] = [];
   for (let i = 0; i < bandCount; i++) {
     const offset = LADDER_HEADER_BYTES + i * BAND_BYTES;
+    const flags = data.readUInt8(offset + 5);
+    if ((flags & ~(BAND_TIGHT | BAND_FINE)) !== 0) {
+      throw new Error(`Unsupported flags on band ${i}`);
+    }
     bands.push({
-      loBp: data.readInt16LE(offset),
-      hiBp: data.readInt16LE(offset + 2),
-      levels: data.readUInt16LE(offset + 4),
-      spreadLoE1: data.readUInt16LE(offset + 6),
-      spreadHiE1: data.readUInt16LE(offset + 8),
+      lo: data.readInt16LE(offset),
+      hi: data.readInt16LE(offset + 2),
+      levels: data.readUInt8(offset + 4),
+      tight: (flags & BAND_TIGHT) !== 0,
+      fine: (flags & BAND_FINE) !== 0,
+      spreadLo: data.readUInt16LE(offset + 6),
+      spreadHi: data.readUInt16LE(offset + 8),
       sizeLoQuoteAtoms: data.readBigUInt64LE(offset + 10),
       sizeHiQuoteAtoms: data.readBigUInt64LE(offset + 18),
     });
