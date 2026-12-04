@@ -1542,7 +1542,7 @@ impl<
                 remaining_base_atoms = BaseAtoms::ZERO;
             }
 
-            // Place the reverse order if the maker was a reverse order type.
+            // Re-rest the reverse maker after settling this fill.
             // This is non-trivial because in order to prevent tons of orders
             // filling the books on partial fills, we coalesce on top of book.
             if is_maker_reverse {

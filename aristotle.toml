@@ -454,14 +454,16 @@ Conditions and conclusions from the assessed claim, in declaration order:
 [requested_properties.r18_reverse_placement]
 kind = "natural_language"
 property = '''
-A represented market, supported non-global maker, present seat, safe comparison prices, storage
-and funding establish the complete reverse helper result. Capped fresh and coalesced quantities
-satisfy the derived integer bounds and exact funded debits. A reverse-price error preserves the
-market; a returned price gives the stated placement effects. The Rust function
-place_reverse_order_after_fill completes under the represented market, supported non-global
-maker type, present seat, safe comparison prices, free block and available funding. The helper
-calculates a capped amount and derives its integer bounds. A reversed-price error leaves the
-market unchanged; a price value yields the stated placement effects.
+Verify the post-fill reverse-order block (if is_maker_reverse) inside place_order_on_side
+in programs/manifest/src/state/market.rs, including its call to get_reverse_bid_coalesce_amounts.
+Compare the state immediately before and after this block, after the maker fill has settled.
+If maker_price_reverse is an error, reverse placement leaves this state unchanged. With a
+returned price, the funded reverse quantity either rests fresh, coalesces into the eligible
+order, or is zero. Its size fits u64. A fresh bid reserves its rounded-up quote cost; a
+coalesced bid debits the increase in rounded-up reservation at the existing order's price.
+Neither debit exceeds the quote received. An ask debits exactly the base placed, bounded
+by the received base and the remaining size capacity. Preserve unrelated orders and balances.
+The similarly named market_helpers::place_reverse_order is a separate implementation.
 
 Conditions and conclusions from the assessed claim, in declaration order:
 - The market and reverse-price invariants hold

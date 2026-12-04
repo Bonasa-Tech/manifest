@@ -23,6 +23,11 @@ concurrency:
 
 jobs:
   verify:
+    name: Verify ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [tree-cancellation, custody-settlement, matching-reverse, quotation-swaps]
     runs-on: ubuntu-latest
     timeout-minutes: 315
     steps:
@@ -35,4 +40,5 @@ jobs:
       - run: python -m pip install 'aristotlelib==3.4.0' 'tomli-w==1.2.0'
       - run: bash scripts/aristotle-ci.sh --timeout 300
         env:
+          ARISTOTLE_GROUP: ${{ matrix.group }}
           ARISTOTLE_API_KEY: ${{ secrets.ARISTOTLE_API_KEY }}

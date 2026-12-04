@@ -16,8 +16,8 @@ git ls-files -z -- \
 project="$scratch/manifest"
 mkdir "$project"
 tar -cf - --null -T "$scratch/files" | tar -xf - -C "$project"
-python3 scripts/aristotle-workspace.py "$project"
-cp aristotle.toml "$project/"
+group=${ARISTOTLE_GROUP:-all}
+python3 scripts/aristotle-workspace.py "$project" "$group"
 revision=$(git rev-parse --short HEAD)
 cd "$project"
 # Resolve against the repository lock first, then check the exact upload.
@@ -27,4 +27,4 @@ git init -q
 git add -- Cargo.toml Cargo.lock rust-toolchain.toml lib programs aristotle.toml
 git -c user.name=CI -c user.email=ci@localhost commit -qm "Manifest source $revision"
 cd - > /dev/null
-aristotle ci --directory "$project" --name "Manifest verification at $revision" --fail-on no-verdict "$@"
+aristotle ci --directory "$project" --name "Manifest $group at $revision" --fail-on no-verdict "$@"

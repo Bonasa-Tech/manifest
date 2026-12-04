@@ -42,3 +42,23 @@ for member in members:
 
 workspace["workspace"]["dependencies"] = {name: deps[name] for name in deps if name in inherited}
 write(manifest, workspace)
+
+# Partition the canonical manifest by shared Rust implementation.
+groups = {
+    "tree-cancellation": {1, 2, 5, 13, 14, 15},
+    "custody-settlement": {6, 7, 8, 9, 10, 11, 12},
+    "matching-reverse": {3, 4, 16, 17, 18},
+    "quotation-swaps": set(range(19, 29)),
+}
+properties = read(Path("aristotle.toml"))
+requested = properties["requested_properties"]
+numbers = [int(key.split("_", 1)[0].removeprefix("r")) for key in requested]
+assigned = [number for group in groups.values() for number in group]
+if sorted(numbers) != sorted(assigned) or len(set(assigned)) != len(assigned):
+    raise ValueError("Each numbered Aristotle result must belong to exactly one group")
+group = sys.argv[2]
+if group != "all":
+    properties["requested_properties"] = {
+        key: requested[key] for key, number in zip(requested, numbers) if number in groups[group]
+    }
+write(root / "aristotle.toml", properties)
