@@ -4,8 +4,6 @@
 
 <h3 align="center">The Spot CLOB on Solana.</h3>
 
-<p align="center">Trade everything for nothing.</p>
-
 <p align="center">
   <a href="https://manifest.trade">Launch App</a> ·
   <a href="https://manifest.trade/about">About</a> ·
@@ -47,8 +45,8 @@ roughly $50B in cumulative volume as of December 2026.
 
 | Program | Mainnet address |
 |--|--|
-| Manifest (core) | [`MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms`](https://explorer.manifest.trade/address/MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms) |
-| Wrapper | [`wMNFSTkir3HgyZTsB7uqu3i7FA73grFCptPXgrZjksL`](https://explorer.manifest.trade/address/wMNFSTkir3HgyZTsB7uqu3i7FA73grFCptPXgrZjksL) |
+| Manifest (core) | [`MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms`](https://solscan.io/account/MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms) |
+| Wrapper | [`wMNFSTkir3HgyZTsB7uqu3i7FA73grFCptPXgrZjksL`](https://solscan.io/account/wMNFSTkir3HgyZTsB7uqu3i7FA73grFCptPXgrZjksL) |
 
 ## Whitepaper
 
@@ -79,7 +77,6 @@ Read [The Orderbook Manifesto](https://manifest.trade/whitepaper.pdf).
 - Anchor is a good starting point on Solana, but a program on the hot path of every trade should not pay its compute overhead.
 - Low creation rent means smaller tokens with less volume can still have an orderbook.
 - Licensed GPL-3.0.
-- Open orders separation matters for margin trading, where reads of a trader's open orders are frequent. The wrapper keeps open orders in a separate account, so a margin exchange can read-lock it without contending on the market and lands its transactions more often.
 - The number of accounts in a swap is a limiting factor for some routers. Swaps that do not touch global orders use the theoretical minimum number of accounts.
 - CU is a major cost for market makers. [Benchmarks](https://bonasa-tech.github.io/manifest/dev/bench/) run on every change to main and show lower CU, especially at higher percentiles.
 - Token-2022 mints and extensions are supported. The extra cost of Token-2022 is only paid when a Token-2022 mint is actually being moved.
@@ -106,7 +103,7 @@ The account begins with a 256-byte fixed header holding the market's static data
 
 Markets are not allocated at a fixed maximum size. A new market account is only the header plus one free block, and the program keeps the invariant that at least one free block is always available. When an instruction consumes the last free block (`ClaimSeat`, `BatchUpdate`, or a `Swap` that rests a reverse order), it reallocates the account by another 80 bytes in the same instruction and charges the rent to the payer that needed the space. `Expand` exists separately for when the rent payer is not the transaction signer. Blocks freed by cancelled or filled orders go back on the free list and are reused before the account grows again.
 
-The result is that rent scales with what a market actually uses, and integrators never have to preallocate or crank space. The program is written without Anchor and with zero-copy access to the account, and CU per instruction is [benchmarked in CI](https://bonasa-tech.github.io/manifest/dev/bench/) on every change to main.
+The result is that rent scales with what a market actually uses, and integrators never have to preallocate space or send separate instructions to grow a market. The program is written without Anchor and with zero-copy access to the account, and CU per instruction is [benchmarked in CI](https://bonasa-tech.github.io/manifest/dev/bench/) on every change to main.
 
 ### Core vs Wrapper
 
@@ -212,7 +209,6 @@ with a threshold of 4 of 5 signers.
 - [Documentation](https://bonasa-tech.github.io/manifest)
 - [TypeScript SDK](https://www.npmjs.com/package/@bonasa-tech/manifest-sdk) (`@bonasa-tech/manifest-sdk`)
 - AI skill for agent workflows: [skills/manifest/SKILL.md](skills/manifest/SKILL.md)
-- Explorer: [explorer.manifest.trade](https://explorer.manifest.trade/) is a fork of the Solana explorer ([source](https://github.com/Bonasa-Tech/explorer/tree/master)) that decodes Manifest instructions and parses fill logs. The changes needed to parse a non-Anchor program are too specific to upstream.
 - [X](https://x.com/ManifestTrade) · [Telegram](https://t.me/manifest_trade) · [Linktree](https://linktr.ee/ManifestTrade)
 
 ### Tip Jar
