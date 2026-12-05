@@ -1,5 +1,5 @@
 # Manifest V2 report, section 3. One check per numbered result.
-# R14 and R15 track the current stale-hint fallback; the other claims follow the report.
+# R14 and R15 cover stale-hint fallback. R22 covers the missing-global-account stop.
 
 # R01 — Insert a fresh order (Representation.insert)
 [requested_properties.r01_representation_insert]
@@ -544,25 +544,16 @@ Conditions and conclusions from the assessed claim, in declaration order:
 - The matching quote charge is within the input budget
 '''
 
-# R22 — Quote-output target or liquidity exhaustion (Quotation.outputTarget)
+# R22 — Quote-output target, liquidity exhaustion, or missing global account
 [requested_properties.r22_quotation_output_target]
 kind = "natural_language"
+assumptions = "For an incoming ask, all relevant bid prices are positive. Matching fills the base amount selected by the successful impact_base_atoms_with_slot quotation, with the same book, slot, supplied global accounts, and fill accounting."
 property = '''
-For an incoming ask whose selected base amount has been filled, positive prices and the related
-quotation and matching histories imply that matching reaches the quote target or exhausts the
-available live base liquidity. For an incoming ask whose selected base amount has been filled,
-matching reaches the quote target or exhausts the available live base liquidity. Positive
-prices, the exact quotation trace and the related current matching history are required. This is
-not an unconditional guarantee of the requested quote output.
-
-Conditions and conclusions from the assessed claim, in declaration order:
-- Matching and quotation have the stated accounting
-- The finite history ends at this current market
-- The incoming order is an ask
-- The exact quotation trace selects the base amount
-- Each relevant order price is positive
-- Matching has filled the selected base amount
-- The quote target is reached or live liquidity is spent
+Matching reaches the requested quote target, exhausts all available live bid liquidity,
+or the quotation walk stops at the first non-expired global bid it encounters whose
+required global account was omitted. In that last case the returned base amount counts
+only fills preceding that bid in book order. It includes neither the blocking bid nor
+any later bid, even if a worse-priced local bid could otherwise fill the remainder.
 '''
 
 # R23 — Stop quotation when the target is reached (Quotation.reachedTarget)
