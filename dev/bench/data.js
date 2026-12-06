@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796296351922,
+  "lastUpdate": 1796569222003,
   "repoUrl": "https://github.com/Bonasa-Tech/manifest",
   "entries": {
     "CU Benchmark": [
@@ -15935,6 +15935,72 @@ window.BENCHMARK_DATA = {
           {
             "name": "MFX_99",
             "value": 2393,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "mail@maximilianschneider.net",
+            "name": "Maximilian Schneider",
+            "username": "mschneider"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a93be664fbb641101be6351468cd421128c40add",
+          "message": "liquidity-wrapper: band flags, design centre and reversed levels (#804)\n\nliquidity-wrapper: band flags for ReverseTight spreads and fine edges\n\nA band can now choose its Manifest reverse order type and the resolution\nof its edges. Bands without flags read and place exactly as before.\n\nBand layout (still 26 bytes): the u16 level count becomes a u8 plus a\nflags byte. Little-endian, so any band of up to 255 levels is the same\nbytes as before.\n- BAND_TIGHT: spreads in 1e-8, placed as ReverseTight (down to 0.01 bp).\n- BAND_FINE: edges in hundredths of a basis point (up to ±327.67 bp).\n- No flags: the old rule, ReverseTight below 6.6 bp, Reverse above.\n- Unknown flag bits, and nonzero reserved header bytes, are refused, so\n  they stay free for later.\n\nThe ladder version stays 2 and the position layout is unchanged. The\norder type is now chosen in the ladder, which hands PlaceOrders each\norder's type and spread in Manifest's units.\n\nA 121-order PlaceOrders goes from 618k to 650k CU.\n\nThe TS client renames LadderBand fields to lo/hi/spreadLo/spreadHi, adds\ntight/fine and MAX_BAND_LEVELS, and refuses unknown flags when decoding.\n\nDeploy only after clients cap bands at 255 levels and a scan confirms\nevery live position has at most 255 levels per band and zero header\nbytes 2–3.\n\nBumps liquidity-wrapper to 0.2.0.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-06T15:51:58+01:00",
+          "tree_id": "eb52aab3d9e617064f5641e935fffb44515ecc30",
+          "url": "https://github.com/Bonasa-Tech/manifest/commit/a93be664fbb641101be6351468cd421128c40add"
+        },
+        "date": 1796569220568,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "PHX_50",
+            "value": 6748,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_95",
+            "value": 8819,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_99",
+            "value": 10866,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_50",
+            "value": 1134,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_95",
+            "value": 1594,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_99",
+            "value": 2392,
             "range": "",
             "unit": "CU",
             "extra": ""
