@@ -1,4 +1,5 @@
 use bytemuck::{Pod, Zeroable};
+use manifest::state::OrderType;
 use pinocchio::error::ProgramError;
 use solana_program::pubkey::Pubkey;
 use static_assertions::const_assert_eq;
@@ -158,7 +159,7 @@ pub fn get_trader_address(position: &Pubkey) -> (Pubkey, u8) {
 // ───────────────────────────── ladder ─────────────────────────────
 //
 // The ladder is a list of bands, each spreading `levels` orders evenly over
-// [lo_bp, hi_bp] around the opening price. Order k is level k counted through
+// [lo, hi] around the opening price. Order k is level k counted through
 // the bands in order. The client (manifest-app lib/spreads/ladder.ts)
 // computes the same orders with the same integer arithmetic to preview and to
 // pick which ones to place.
@@ -170,13 +171,31 @@ pub fn get_trader_address(position: &Pubkey) -> (Pubkey, u8) {
 // towards hi, an ask band's fall), spreads that widen away from it (the
 // other way round), and several bands for any other curve.
 //
-//   header: version u8 (= 2), band count u8, 2 reserved bytes
-//   band:   lo_bp i16, hi_bp i16, levels u16, spread_lo_e1 u16,
-//           spread_hi_e1 u16, size_lo_quote_atoms u64, size_hi_quote_atoms u64
+//   header: version u8 (= 2), band count u8, 2 reserved bytes (= 0)
+//   band:   lo i16, hi i16, levels u8, flags u8, spread_lo u16, spread_hi u16,
+//           size_lo_quote_atoms u64, size_hi_quote_atoms u64
+//
+// A band's flags choose between two settings each:
+// - BAND_TIGHT: spreads in 1e-8 (up to 6.5535 bps), placed as ReverseTight.
+//   Without it spreads are in tenths of a basis point (up to 6553.5 bps),
+//   placed as ReverseTight below 6.6 bps and as Reverse from there.
+// - BAND_FINE: edges in hundredths of a basis point (up to ±327.67 bps).
+//   Without it edges are in basis points.
+//
+// A band without flags reads as bands did before there were any: then
+// levels was a u16, and as one of up to 255 levels it is the same bytes.
 
 pub const LADDER_VERSION: u8 = 2;
 const LADDER_HEADER_BYTES: usize = 4;
 const BAND_BYTES: usize = 26;
+
+/// Band flag: spreads in 1e-8, placed as ReverseTight.
+pub const BAND_TIGHT: u8 = 1;
+/// Band flag: edges in hundredths of a basis point.
+pub const BAND_FINE: u8 = 2;
+/// Below this many tenths of a basis point a band without BAND_TIGHT places
+/// ReverseTight, its spread scaled to 1e-8.
+const TIGHT_BELOW_E1: u16 = 66;
 
 /// Scale of `rel_e8`, an order's distance from the opening price.
 const REL_ONE: i128 = 100_000_000;
@@ -188,22 +207,51 @@ const MIN_PRICE_EXP: i32 = -18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Band {
-    pub lo_bp: i16,
-    pub hi_bp: i16,
-    pub levels: u16,
-    /// Reverse spread of the lowest and of the highest level, in tenths of
-    /// a basis point.
-    pub spread_lo_e1: u16,
-    pub spread_hi_e1: u16,
+    /// Edges around the opening price, in basis points or, `fine`, in
+    /// hundredths of one.
+    pub lo: i16,
+    pub hi: i16,
+    pub levels: u8,
+    /// Spreads in 1e-8, placed as ReverseTight; else in tenths of a basis
+    /// point.
+    pub tight: bool,
+    /// Edges in hundredths of a basis point; else in basis points.
+    pub fine: bool,
+    /// Reverse spread of the lowest and of the highest level.
+    pub spread_lo: u16,
+    pub spread_hi: u16,
     /// Size of the lowest and of the highest level, in quote atoms.
     pub size_lo_quote_atoms: u64,
     pub size_hi_quote_atoms: u64,
 }
 
+impl Band {
+    /// 1e-8 per unit of `lo` and `hi`.
+    fn edge_e8(&self) -> i64 {
+        if self.fine {
+            100
+        } else {
+            10_000
+        }
+    }
+
+    /// The order type and spread, in that type's unit, of level `i`.
+    fn spread(&self, i: usize) -> (OrderType, u16) {
+        let s = lerp(self.spread_lo as u64, self.spread_hi as u64, i, self.levels) as u16;
+        if self.tight {
+            (OrderType::ReverseTight, s)
+        } else if s < TIGHT_BELOW_E1 {
+            (OrderType::ReverseTight, s * 1000)
+        } else {
+            (OrderType::Reverse, s)
+        }
+    }
+}
+
 /// Level `i`'s share of a value that runs in a straight line from `lo` at a
 /// band's lowest level to `hi` at its highest, rounded towards `lo`. A band
 /// of one level takes `lo`.
-fn lerp(lo: u64, hi: u64, i: usize, levels: u16) -> u64 {
+fn lerp(lo: u64, hi: u64, i: usize, levels: u8) -> u64 {
     if levels <= 1 {
         return lo;
     }
@@ -223,7 +271,13 @@ impl<'a> Ladder<'a> {
     /// Checks the encoding and every band, so later reads cannot fail; the
     /// ladder and how many orders it describes.
     pub fn parse(bytes: &'a [u8]) -> Result<(Self, usize), ProgramError> {
-        if bytes.len() < LADDER_HEADER_BYTES || bytes[0] != LADDER_VERSION {
+        // Reserved bytes and flags this program does not know are refused,
+        // so that they can mean something later.
+        if bytes.len() < LADDER_HEADER_BYTES
+            || bytes[0] != LADDER_VERSION
+            || bytes[2] != 0
+            || bytes[3] != 0
+        {
             return Err(ProgramError::InvalidInstructionData);
         }
         let n = bytes[1] as usize;
@@ -237,10 +291,11 @@ impl<'a> Ladder<'a> {
             // Every price stays above zero: lo > -100%.
             // Spreads above zero at both ends are above zero in between.
             if b.levels == 0
-                || b.hi_bp <= b.lo_bp
-                || b.lo_bp <= -10_000
-                || b.spread_lo_e1 == 0
-                || b.spread_hi_e1 == 0
+                || b.hi <= b.lo
+                || b.lo as i64 * b.edge_e8() <= -(REL_ONE as i64)
+                || b.spread_lo == 0
+                || b.spread_hi == 0
+                || ladder.band_bytes(i)[5] & !(BAND_TIGHT | BAND_FINE) != 0
             {
                 return Err(ProgramError::InvalidInstructionData);
             }
@@ -261,14 +316,20 @@ impl<'a> Ladder<'a> {
         self.bytes[1] as usize
     }
 
+    fn band_bytes(&self, i: usize) -> &[u8] {
+        &self.bytes[LADDER_HEADER_BYTES + i * BAND_BYTES..][..BAND_BYTES]
+    }
+
     pub fn band(&self, i: usize) -> Band {
-        let b = &self.bytes[LADDER_HEADER_BYTES + i * BAND_BYTES..][..BAND_BYTES];
+        let b = self.band_bytes(i);
         Band {
-            lo_bp: i16::from_le_bytes([b[0], b[1]]),
-            hi_bp: i16::from_le_bytes([b[2], b[3]]),
-            levels: u16::from_le_bytes([b[4], b[5]]),
-            spread_lo_e1: u16::from_le_bytes([b[6], b[7]]),
-            spread_hi_e1: u16::from_le_bytes([b[8], b[9]]),
+            lo: i16::from_le_bytes([b[0], b[1]]),
+            hi: i16::from_le_bytes([b[2], b[3]]),
+            levels: b[4],
+            tight: b[5] & BAND_TIGHT != 0,
+            fine: b[5] & BAND_FINE != 0,
+            spread_lo: u16::from_le_bytes([b[6], b[7]]),
+            spread_hi: u16::from_le_bytes([b[8], b[9]]),
             size_lo_quote_atoms: u64::from_le_bytes(b[10..18].try_into().unwrap()),
             size_hi_quote_atoms: u64::from_le_bytes(b[18..26].try_into().unwrap()),
         }
@@ -404,11 +465,11 @@ fn partition_point(n: usize, pred: impl Fn(usize) -> bool) -> usize {
 }
 
 /// Level `i`'s centre relative to the opening price, in 1e-8: lo + (i + ½) ·
-/// width / levels. Fits an i64 (at most about 3.3e8 · 2^17), and rises with
+/// width / levels. Fits an i64 (at most about 3.3e8 · 2^9), and rises with
 /// the level.
 fn level_rel_e8(b: &Band, i: usize) -> i64 {
-    let lo = b.lo_bp as i64 * 10_000;
-    let width = (b.hi_bp as i64 - b.lo_bp as i64) * 10_000;
+    let lo = b.lo as i64 * b.edge_e8();
+    let width = (b.hi as i64 - b.lo as i64) * b.edge_e8();
     lo + (2 * i as i64 + 1) * width / (2 * b.levels as i64)
 }
 
@@ -422,7 +483,9 @@ pub struct LadderOrder {
     pub price_exponent: i8,
     /// Quote atoms a bid locks: base × price, rounded up as Manifest does.
     pub quote_atoms: u64,
-    pub spread_e1: u16,
+    /// Reverse or ReverseTight, with its spread in that type's unit.
+    pub order_type: OrderType,
+    pub spread: u16,
     /// Distance from the opening price, in 1e-8 of it.
     pub distance_e8: u64,
 }
@@ -491,18 +554,15 @@ fn level_order(
     if rel_e8 == 0 || base_atoms == 0 {
         return Ok(None);
     }
+    let (order_type, spread) = b.spread(i as usize);
     Ok(Some(LadderOrder {
         is_bid: rel_e8 < 0,
         base_atoms,
         price_mantissa: mantissa as u32,
         price_exponent: exponent as i8,
         quote_atoms,
-        spread_e1: lerp(
-            b.spread_lo_e1 as u64,
-            b.spread_hi_e1 as u64,
-            i as usize,
-            b.levels,
-        ) as u16,
+        order_type,
+        spread,
         distance_e8: rel_e8.unsigned_abs() as u64,
     }))
 }
