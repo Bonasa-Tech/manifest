@@ -20,7 +20,10 @@ import {
   cleanRaceErrorCode,
   createMarketSweepInstruction,
   createUnbackedTracker,
+  describeSweepFailure,
   findCleanableOrders,
+  instructionErrorIndex,
+  instructionErrorKind,
   packInstructions,
   parseGlobalDeposits,
   planMarket,
@@ -29,6 +32,8 @@ import {
   selectStableUnbacked,
   sweepComputeUnits,
   sweepSelectionBreakdown,
+  topLevelComputeUse,
+  uncappedSweepComputeUnits,
   type CleanableOrder,
   type GlobalAccount,
   type MarketPlan,
@@ -714,6 +719,86 @@ test('sweep compute scales with account size', () => {
     planOf(new Array(200).fill(O).concat([0, 0])),
   );
   assert.ok(large > small, `${large} should exceed ${small}`);
+});
+
+test('a relocating sweep is budgeted for the seat-tree rebuild it triggers', () => {
+  // Same market, same bytes: the only difference is the relocation budget, and
+  // any nonzero budget makes the processor rebuild the seat tree from every
+  // survivor. Budgeting both the same is what sent batches over their limit.
+  const layout = [0, 0, 0, ...new Array(40).fill(S)];
+  const relocating = planOf(layout);
+  const sweepOnly = planOf(layout, 0n, false);
+  assert.equal(relocating.relocations, 1);
+  assert.equal(sweepOnly.relocations, 0);
+  assert.ok(
+    sweepComputeUnits(relocating) > sweepComputeUnits(sweepOnly) + 20_000,
+    `${sweepComputeUnits(relocating)} should exceed ${sweepComputeUnits(sweepOnly)} by the rebuild`,
+  );
+});
+
+test('a market whose rebuild cannot fit one transaction is planned sweep-only', () => {
+  // 1,800 seats: the rebuild alone is over a million CU, so the relocating
+  // plan is unsendable and the fallback must be the sweep-only one rather than
+  // a plan budgeted at the ceiling and failing in simulation.
+  const plan = planOf([0, 0, 0, ...new Array(1_800).fill(S)]);
+  assert.equal(plan.relocations, 0, 'relocation dropped');
+  assert.ok(plan.relocationSkippedForCompute, 'flagged for the operator');
+  assert.ok(
+    sweepComputeUnits(plan) < 1_400_000,
+    `${sweepComputeUnits(plan)} must fit a transaction`,
+  );
+  // Still worth sweeping: the fees and the existing free tail come back.
+  assert.ok(uncappedSweepComputeUnits(plan) < 1_400_000);
+  // A market small enough to relocate keeps its relocation and its flag clear.
+  const modest = planOf([0, 0, 0, ...new Array(40).fill(S)]);
+  assert.equal(modest.relocationSkippedForCompute, false);
+});
+
+test('per-leg compute is read from the logs, skipping CPI frames', () => {
+  const use = topLevelComputeUse([
+    'Program MNFST invoke [1]',
+    'Program MNFST consumed 7873 of 1389400 compute units',
+    'Program MNFST success',
+    'Program MNFST invoke [1]',
+    'Program Tokenkeg invoke [2]',
+    'Program Tokenkeg consumed 4645 of 1300000 compute units',
+    'Program Tokenkeg success',
+    'Program MNFST consumed 1235136 of 1374146 compute units',
+    'Program MNFST failed: exceeded CUs meter at BPF instruction',
+  ]);
+  assert.deepEqual(use, [
+    { consumed: 7873, budget: 1389400 },
+    { consumed: 1235136, budget: 1374146 },
+  ]);
+});
+
+test('a failed sweep names the market, the leg and the compute it ran out of', () => {
+  const plans = [
+    planOf([O, O, O, 0, 0, 0]),
+    planOf([0, 0, 0, ...new Array(40).fill(S)]),
+  ];
+  const message = describeSweepFailure(plans, 1_000_000, {
+    err: { InstructionError: [1, 'ProgramFailedToComplete'] },
+    unitsConsumed: 999_000,
+    logs: [
+      'Program MNFST invoke [1]',
+      'Program MNFST consumed 7873 of 1000000 compute units',
+      'Program MNFST success',
+      'Program MNFST invoke [1]',
+      'Program MNFST failed: exceeded CUs meter at BPF instruction',
+    ],
+  });
+  assert.ok(message.includes('leg 1 of 2'), message);
+  assert.ok(message.includes('ProgramFailedToComplete'), message);
+  assert.ok(message.includes('ran out of compute'), message);
+  assert.ok(message.includes('40 seats'), message);
+  assert.ok(message.includes('<-- failed here'), message);
+  assert.ok(message.includes('not reached'), message);
+  assert.equal(instructionErrorIndex({ InstructionError: [3, 'X'] }), 3);
+  assert.equal(
+    instructionErrorKind({ InstructionError: [3, { Custom: 21 }] }),
+    'Custom(21)',
+  );
 });
 
 if (failures > 0) {

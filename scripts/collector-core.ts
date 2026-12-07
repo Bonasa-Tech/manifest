@@ -137,6 +137,13 @@ export type MarketPlan = {
    * ~406,400 lamports, so these are never selected.
    */
   expandsOnDefrag: boolean;
+  /**
+   * True when relocation was asked for but dropped because the seat-tree
+   * rebuild it triggers does not fit one transaction (see
+   * {@link uncappedSweepComputeUnits}). The plan is the sweep-only one: fees
+   * and the existing free tail still come back, the interior holes wait.
+   */
+  relocationSkippedForCompute: boolean;
 };
 
 export type CleanableOrder = {
@@ -172,6 +179,25 @@ export function planMarket(
   account: MarketAccount,
   options: { relocate: boolean } = { relocate: true },
 ): MarketPlan | null {
+  const plan = planMarketIn(account, options.relocate);
+  if (plan === null || plan.relocations === 0) return plan;
+  // A relocating sweep that cannot fit one transaction is not a sweep: the
+  // batch it lands in gets a budget smaller than the market needs and dies
+  // with ProgramFailedToComplete, taking its whole batch with it. Fall back to
+  // the sweep-only plan, which collects the fees and the free tail for a tiny
+  // fraction of the compute, and leave the interior holes for a run that can
+  // afford them.
+  if (uncappedSweepComputeUnits(plan) <= MAX_COMPUTE_UNITS) return plan;
+  const sweepOnly = planMarketIn(account, false);
+  return sweepOnly === null
+    ? null
+    : { ...sweepOnly, relocationSkippedForCompute: true };
+}
+
+function planMarketIn(
+  account: MarketAccount,
+  relocate: boolean,
+): MarketPlan | null {
   const { data, lamports, pubkey } = account;
   if (data.length < MARKET_FIXED_SIZE) return null;
   const allocated = data.readUInt32LE(NUM_BYTES_ALLOCATED_OFFSET);
@@ -201,10 +227,10 @@ export function planMarket(
   // the keep_count + 2 floor down into holes, so the frontier lands at the
   // floor and the gathered holes truncate with the tail.
   const floor = live + DEFRAG_SPARE_BLOCKS;
-  const relocations = options.relocate
+  const relocations = relocate
     ? liveBlocks.filter((block) => block >= floor).length
     : 0;
-  const newBlocks = options.relocate ? floor : Math.max(frontier, floor);
+  const newBlocks = relocate ? floor : Math.max(frontier, floor);
   const postSpace = MARKET_FIXED_SIZE + newBlocks * MARKET_BLOCK_SIZE;
   const excessLamports = lamports - rentMinimum(data.length);
   const reclaimedRentLamports = BigInt(
@@ -238,6 +264,7 @@ export function planMarket(
     recoveredLamports:
       (excessLamports > 0n ? excessLamports : 0n) + reclaimedRentLamports,
     expandsOnDefrag: blocks - live < DEFRAG_SPARE_BLOCKS,
+    relocationSkippedForCompute: false,
   };
 }
 
@@ -877,18 +904,43 @@ const MAX_COMPUTE_UNITS = 1_400_000;
 // having consumed zero compute units, which looks like a program bug.
 const MAX_LOADED_ACCOUNTS_DATA_SIZE = 64 * 1024 * 1024;
 // Mirrors scripts/defrag/defrag.mjs, calibrated on the stage-3 mainnet runs:
-// ~1 CU/byte on the largest market, higher per byte on small relocation-heavy
-// ones, so 2.5/byte with a floor keeps headroom. The mark phase scans every
-// allocated block whatever the budgets say, which is why the floor is high and
-// why sweep-only is not materially cheaper to budget for.
+// ~1 CU/byte on the largest market, so 2.5/byte with a floor keeps headroom.
+// The mark phase scans every allocated block whatever the budgets say, which
+// is why the floor is high. These two terms cover a sweep-only run; a
+// relocating one adds the seat-tree rebuild below.
 const SWEEP_CU_BASE = 80_000;
 const SWEEP_CU_PER_BYTE = 2.5;
+// A NONZERO relocation budget costs far more than the bytes it touches, and
+// the cost scales with the seat count rather than the account size: any budget
+// above zero makes the processor rebuild the whole seat tree (in
+// market_defrag.rs, preserve_seat_tree holds only at a zero budget), one
+// red-black insert per surviving seat, and then patch every resting order's
+// owner index in a second walk. Measured on mainnet at 420-790 CU per seat -
+// it climbs with log(seats) - and ~200 per order, so a seat-heavy market is a
+// step change: ENhU8...kPapQ (2,398 seats, 207 orders) costs 114,996 CU at a
+// zero budget and 1,235,136 CU at a budget of one. Leaving this term out is
+// what put sweep batches over their own compute budget.
+const SEAT_REBUILD_CU_PER_SEAT = 600;
+const ORDER_OWNER_PATCH_CU_PER_ORDER = 200;
+
+/**
+ * The compute a sweep of this market needs, before the per-transaction
+ * ceiling. Above {@link MAX_COMPUTE_UNITS} the relocating sweep cannot be sent
+ * at all, which is what {@link planMarket} checks.
+ */
+export function uncappedSweepComputeUnits(plan: MarketPlan): number {
+  const seatRebuild =
+    plan.relocations > 0
+      ? SEAT_REBUILD_CU_PER_SEAT * plan.seats +
+        ORDER_OWNER_PATCH_CU_PER_ORDER * plan.orders
+      : 0;
+  return Math.ceil(
+    SWEEP_CU_BASE + SWEEP_CU_PER_BYTE * plan.space + seatRebuild,
+  );
+}
 
 export const sweepComputeUnits = (plan: MarketPlan): number =>
-  Math.min(
-    MAX_COMPUTE_UNITS,
-    Math.ceil(SWEEP_CU_BASE + SWEEP_CU_PER_BYTE * plan.space),
-  );
+  Math.min(MAX_COMPUTE_UNITS, uncappedSweepComputeUnits(plan));
 
 /**
  * Greedily pack instructions into transactions, bounded by a leg cap, by the
@@ -1060,6 +1112,168 @@ export const cleanRaceErrorCode = (value: unknown): number | null => {
   return CLEAN_RACE_ERROR_CODES.has(code) ? code : null;
 };
 
+/** What a simulation told us, including the logs a failure needs explaining. */
+export type SimulationOutcome = {
+  err: unknown;
+  unitsConsumed?: number;
+  logs?: readonly string[] | null;
+};
+
+/**
+ * The instruction index an `InstructionError` names, or null. Reads the
+ * structured `err` a simulation returns and the message a send throws alike
+ * (see {@link safeStringify}), because the index is what identifies WHICH leg
+ * of a batch failed - without it a multi-market failure names no market.
+ */
+export const instructionErrorIndex = (value: unknown): number | null => {
+  const match = safeStringify(value).match(
+    /"InstructionError"\s*:\s*\[\s*(\d+)/,
+  );
+  return match === null ? null : Number(match[1]);
+};
+
+/** The error variant an `InstructionError` names, e.g. ProgramFailedToComplete. */
+export const instructionErrorKind = (value: unknown): string | null => {
+  const text = safeStringify(value);
+  const named = text.match(
+    /"InstructionError"\s*:\s*\[\s*\d+\s*,\s*"([A-Za-z]+)"/,
+  );
+  if (named !== null) return named[1];
+  const custom = text.match(
+    /"InstructionError"\s*:\s*\[\s*\d+\s*,\s*\{\s*"Custom"\s*:\s*(\d+)/,
+  );
+  return custom === null ? null : `Custom(${custom[1]})`;
+};
+
+/**
+ * What each TOP-LEVEL instruction consumed, in order, read from the simulation
+ * logs. Nested CPI frames are skipped: only depth-1 frames are legs of our
+ * batch, and the token-program invokes a sweep makes would otherwise be
+ * counted as legs and shift every index.
+ */
+export function topLevelComputeUse(
+  logs: readonly string[] | null | undefined,
+): { consumed: number; budget: number }[] {
+  const use: { consumed: number; budget: number }[] = [];
+  let depth = 0;
+  for (const line of logs ?? []) {
+    const invoke = line.match(/^Program \S+ invoke \[(\d+)\]$/);
+    if (invoke !== null) {
+      depth = Number(invoke[1]);
+      continue;
+    }
+    const consumed = line.match(
+      /^Program \S+ consumed (\d+) of (\d+) compute units$/,
+    );
+    if (consumed !== null) {
+      if (depth === 1)
+        use.push({
+          consumed: Number(consumed[1]),
+          budget: Number(consumed[2]),
+        });
+      depth = Math.max(0, depth - 1);
+    }
+  }
+  return use;
+}
+
+const withCommas = (value: number): string => value.toLocaleString('en-US');
+
+const plural = (count: number, noun: string): string =>
+  `${withCommas(count)} ${noun}${count === 1 ? '' : 's'}`;
+
+const describeMarketShape = (plan: MarketPlan): string =>
+  `${withCommas(plan.space)} bytes, ${plural(plan.orders, 'order')}, ` +
+  `${plural(plan.seats, 'seat')}, ${plural(plan.interiorHoles, 'interior hole')}, ` +
+  `${plural(plan.freeTailBlocks, 'free tail block')}, ` +
+  `relocation budget ${plan.relocations}` +
+  (plan.relocationSkippedForCompute ? ' (relocation dropped: too costly)' : '');
+
+/**
+ * A leg's estimate, naming the uncapped figure when the transaction ceiling
+ * clipped it: "est 1,400,000" next to a leg that consumed less than that reads
+ * as if the budget was ample, when in fact the batch was short by whatever the
+ * cap hid.
+ */
+const describeEstimate = (plan: MarketPlan): string => {
+  const uncapped = uncappedSweepComputeUnits(plan);
+  return uncapped > MAX_COMPUTE_UNITS
+    ? `est ${withCommas(uncapped)} CU, clipped to ${withCommas(MAX_COMPUTE_UNITS)}`
+    : `est ${withCommas(uncapped).padStart(9)}`;
+};
+
+/**
+ * Explain a failed sweep simulation in the terms the operator needs: which
+ * market failed, what it looks like, what the leg actually cost against what
+ * the script budgeted for it, and - for the compute case - why. The bare
+ * `{"InstructionError":[3,"ProgramFailedToComplete"]}` named neither the
+ * market nor the reason, which is a dead end at 3am on a 20-minute loop.
+ */
+export function describeSweepFailure(
+  plans: readonly MarketPlan[],
+  batchBudget: number,
+  simulation: SimulationOutcome,
+): string {
+  const index = instructionErrorIndex(simulation.err);
+  const kind = instructionErrorKind(simulation.err);
+  const culprit = index === null ? undefined : plans[index];
+  const use = topLevelComputeUse(simulation.logs);
+  const lines: string[] = [
+    `sweep of ${plans.length} markets failed in simulation: ${safeStringify(simulation.err)}`,
+  ];
+  if (culprit !== undefined) {
+    lines.push(
+      `  leg ${index} of ${plans.length} is market ${culprit.pubkey}` +
+        (kind === null ? '' : ` and returned ${kind}`),
+    );
+    lines.push(`  ${culprit.pubkey}: ${describeMarketShape(culprit)}`);
+  } else if (index !== null) {
+    lines.push(
+      `  the error names leg ${index}, which is past the ${plans.length} sweep legs of this batch`,
+    );
+  }
+  lines.push(
+    `  batch budget ${withCommas(batchBudget)} CU` +
+      (simulation.unitsConsumed === undefined
+        ? ''
+        : `, consumed ${withCommas(simulation.unitsConsumed)} CU before it stopped`),
+  );
+  if (
+    kind === 'ProgramFailedToComplete' ||
+    kind === 'ComputationalBudgetExceeded'
+  ) {
+    const spentBefore = use
+      .slice(0, index ?? 0)
+      .reduce((sum, leg) => sum + leg.consumed, 0);
+    lines.push(
+      '  that error on a Defrag leg means the leg ran out of compute: the legs ' +
+        `before it consumed ${withCommas(spentBefore)} CU of the batch budget, ` +
+        'leaving this one less than it needed. A nonzero relocation budget ' +
+        'rebuilds the whole seat tree (~600 CU per seat), which is the term ' +
+        'that most often blows an estimate.',
+    );
+  }
+  if (use.length > 0) {
+    lines.push('  per-leg compute (estimate vs simulated):');
+    for (const [leg, plan] of plans.entries()) {
+      const actual = use[leg];
+      lines.push(
+        `    leg ${String(leg).padStart(2)} ${plan.pubkey} ${describeEstimate(plan)}` +
+          (actual === undefined
+            ? '  not reached'
+            : `  used ${withCommas(actual.consumed).padStart(9)} of ${withCommas(actual.budget)} left`) +
+          (leg === index ? '  <-- failed here' : ''),
+      );
+    }
+  }
+  const logs = simulation.logs ?? [];
+  if (logs.length > 0) {
+    lines.push('  last program logs:');
+    for (const line of logs.slice(-6)) lines.push(`    ${line}`);
+  }
+  return lines.join('\n');
+}
+
 /**
  * One core-side collection pass. Read-only unless `execute` is set.
  *
@@ -1082,7 +1296,7 @@ export async function runCoreCollections(
       instructions: Instruction[],
       computeUnits: number,
       loadedAccountsDataSize: number,
-    ) => Promise<{ err: unknown; unitsConsumed?: number }>;
+    ) => Promise<SimulationOutcome>;
     measure: (instructions: Instruction[]) => number | null;
     sleep: (ms: number) => Promise<void>;
   },
@@ -1113,6 +1327,17 @@ export async function runCoreCollections(
   console.log(
     `${plans.length} markets read; ${expanders} excluded because defrag would expand them at the collector's expense`,
   );
+  const downgraded = plans.filter((plan) => plan.relocationSkippedForCompute);
+  if (downgraded.length > 0) {
+    console.log(
+      `  ${downgraded.length} planned sweep-only instead: a relocating defrag needs a seat-tree ` +
+        'rebuild that does not fit one transaction',
+    );
+    for (const plan of downgraded)
+      console.log(
+        `    ${plan.pubkey} ${plan.seats} seats, ${plan.orders} orders, ${plan.interiorHoles} interior holes left behind`,
+      );
+  }
 
   let sweepCandidates: MarketPlan[];
   if (options.sweepMarketPubkeys === undefined) {
@@ -1392,11 +1617,24 @@ export async function runCoreCollections(
   // one, which reads fresh state and tries again. Both the simulation and the
   // send are guarded, so a failed clean backs cleaning off rather than aborting
   // the pass and taking the sweep down with it.
-  const describeCleanFailure = (reason: unknown): string => {
+  const describeCleanFailure = (
+    reason: unknown,
+    orders?: readonly CleanableOrder[],
+  ): string => {
     const raceCode = cleanRaceErrorCode(reason);
-    return raceCode !== null
-      ? `${CLEAN_RACE_ERROR_CODES.get(raceCode)}: an order moved since the read`
-      : safeStringify(reason);
+    const what =
+      raceCode !== null
+        ? `${CLEAN_RACE_ERROR_CODES.get(raceCode)}: an order moved since the read`
+        : safeStringify(reason);
+    // Which order, not just which error: a clean batch is up to 55 legs, and
+    // the index the error carries is the only thing that names the one that
+    // failed.
+    const leg = instructionErrorIndex(reason);
+    const order = leg === null ? undefined : orders?.[leg];
+    return order === undefined
+      ? what
+      : `${what}; leg ${leg} is order ${order.orderIndex} (${order.kind}) ` +
+          `on market ${order.market}, maker ${order.maker}`;
   };
   const simulateAndSendCleans = async (
     orders: CleanableOrder[],
@@ -1409,7 +1647,7 @@ export async function runCoreCollections(
     const sim = await deps.simulate(ixs, units, MAX_LOADED_ACCOUNTS_DATA_SIZE);
     if (sim.err !== null && sim.err !== undefined) {
       console.warn(
-        `  clean batch of ${orders.length} did not simulate (${describeCleanFailure(sim.err)})`,
+        `  clean batch of ${orders.length} did not simulate (${describeCleanFailure(sim.err, orders)})`,
       );
       return false;
     }
@@ -1428,7 +1666,7 @@ export async function runCoreCollections(
       return true;
     } catch (error) {
       console.warn(
-        `  clean batch of ${orders.length} failed to send (${describeCleanFailure(error)})`,
+        `  clean batch of ${orders.length} failed to send (${describeCleanFailure(error, orders)})`,
       );
       return false;
     }
@@ -1487,8 +1725,11 @@ export async function runCoreCollections(
       MAX_LOADED_ACCOUNTS_DATA_SIZE,
     );
     if (simulation.err !== null && simulation.err !== undefined) {
-      const detail = `${item.label}: ${safeStringify(simulation.err)}`;
-      if (!item.optional) throw new Error(`Simulation failed for ${detail}`);
+      const detail =
+        item.sweepItems === undefined
+          ? `${item.label}: ${safeStringify(simulation.err)}`
+          : describeSweepFailure(item.sweepItems, item.units, simulation);
+      if (!item.optional) throw new Error(detail);
       console.warn(`  skipping ${detail}`);
       continue;
     }

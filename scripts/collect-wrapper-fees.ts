@@ -1154,9 +1154,12 @@ Environment:
             compileTransaction(message),
           );
           const simulation = await simulateTransaction(encoded, false);
+          // Logs included: a failed sweep is diagnosed from the per-leg
+          // "consumed N of M compute units" lines (see describeSweepFailure).
           return {
             err: simulation.err,
             unitsConsumed: simulation.unitsConsumed,
+            logs: simulation.logs,
           };
         },
         buildAndSend: async (instructions, units, dataSize) => {
