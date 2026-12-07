@@ -1154,9 +1154,12 @@ Environment:
             compileTransaction(message),
           );
           const simulation = await simulateTransaction(encoded, false);
+          // Logs included: a failed sweep is diagnosed from the per-leg
+          // "consumed N of M compute units" lines (see describeSweepFailure).
           return {
             err: simulation.err,
             unitsConsumed: simulation.unitsConsumed,
+            logs: simulation.logs,
           };
         },
         buildAndSend: async (instructions, units, dataSize) => {
@@ -1281,6 +1284,15 @@ Environment:
       `Core phases: ${coreResult.transactionsSent} transactions, ` +
         `${formatSOL(coreResult.recoveredLamports + coreResult.cleanRewardLamports)} recovered ` +
         `(${coreResult.marketsSelected} markets, ${coreResult.cleanableOrders} orders cleaned` +
+        (coreResult.sweepsDowngraded.length > 0
+          ? `; ${coreResult.sweepsDowngraded.length} swept sweep-only after a relocating sweep would not fit`
+          : '') +
+        (coreResult.sweepsSkipped.length > 0
+          ? `; ${coreResult.sweepsSkipped.length} markets skipped (retry next pass)`
+          : '') +
+        (coreResult.sweepStoppedEarly
+          ? '; the sweep stopped early after repeated failures'
+          : '') +
         (coreResult.cleanStoppedEarly
           ? '; global clean stopped early after a failed tx (retries next pass)'
           : '') +
