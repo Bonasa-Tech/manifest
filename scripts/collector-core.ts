@@ -138,12 +138,14 @@ export type MarketPlan = {
    */
   expandsOnDefrag: boolean;
   /**
-   * True when relocation was asked for but dropped because the seat-tree
-   * rebuild it triggers does not fit one transaction (see
-   * {@link uncappedSweepComputeUnits}). The plan is the sweep-only one: fees
-   * and the existing free tail still come back, the interior holes wait.
+   * True when this market's relocating sweep is too expensive to share a
+   * transaction (see {@link uncappedSweepComputeUnits}): it is packed alone at
+   * the full ceiling instead. A seat-heavy market can still fit on its own -
+   * the estimate is deliberately conservative - and the pre-send simulation
+   * decides. If even alone it does not fit, the sweep retries it sweep-only
+   * rather than dropping the market.
    */
-  relocationSkippedForCompute: boolean;
+  needsOwnTransaction: boolean;
 };
 
 export type CleanableOrder = {
@@ -181,17 +183,43 @@ export function planMarket(
 ): MarketPlan | null {
   const plan = planMarketIn(account, options.relocate);
   if (plan === null || plan.relocations === 0) return plan;
-  // A relocating sweep that cannot fit one transaction is not a sweep: the
-  // batch it lands in gets a budget smaller than the market needs and dies
-  // with ProgramFailedToComplete, taking its whole batch with it. Fall back to
-  // the sweep-only plan, which collects the fees and the free tail for a tiny
-  // fraction of the compute, and leave the interior holes for a run that can
-  // afford them.
-  if (uncappedSweepComputeUnits(plan) <= MAX_COMPUTE_UNITS) return plan;
-  const sweepOnly = planMarketIn(account, false);
-  return sweepOnly === null
-    ? null
-    : { ...sweepOnly, relocationSkippedForCompute: true };
+  // A relocating sweep whose estimate exceeds one transaction must not share
+  // one: the batch would get a budget smaller than this market needs and die
+  // with ProgramFailedToComplete, taking its batch with it. Give it the whole
+  // transaction and let the simulation decide - the estimate carries a lot of
+  // headroom, so a market this size usually does fit alone, and the sweep
+  // falls back to sweep-only for it if it does not.
+  return uncappedSweepComputeUnits(plan) <= MAX_COMPUTE_UNITS
+    ? plan
+    : { ...plan, needsOwnTransaction: true };
+}
+
+/**
+ * The same market swept without relocating: the fallback when a relocating
+ * sweep will not fit a transaction. Derived from the plan rather than re-read
+ * from the account, so it holds wherever a plan is held, and equal to
+ * `planMarket(account, { relocate: false })` on the same bytes.
+ */
+export function asSweepOnly(plan: MarketPlan): MarketPlan {
+  if (plan.relocations === 0) return plan;
+  const live = plan.orders + plan.seats;
+  // Without relocation the frontier binds: every live block stays put, so only
+  // the free tail above it can go (never below the keep_count + 2 floor).
+  const frontier = live + plan.interiorHoles;
+  const postSpace =
+    MARKET_FIXED_SIZE +
+    Math.max(frontier, live + DEFRAG_SPARE_BLOCKS) * MARKET_BLOCK_SIZE;
+  const reclaimedRentLamports = BigInt(
+    Math.max(0, plan.space - postSpace) * LAMPORTS_PER_BYTE_YEAR_EXEMPT,
+  );
+  return {
+    ...plan,
+    relocations: 0,
+    needsOwnTransaction: false,
+    postSpace,
+    reclaimedRentLamports,
+    recoveredLamports: plan.excessLamports + reclaimedRentLamports,
+  };
 }
 
 function planMarketIn(
@@ -264,7 +292,7 @@ function planMarketIn(
     recoveredLamports:
       (excessLamports > 0n ? excessLamports : 0n) + reclaimedRentLamports,
     expandsOnDefrag: blocks - live < DEFRAG_SPARE_BLOCKS,
-    relocationSkippedForCompute: false,
+    needsOwnTransaction: false,
   };
 }
 
@@ -1068,6 +1096,12 @@ export type CoreCollectionResult = {
    * from one that simply had little to clean.
    */
   cleanStoppedEarly: boolean;
+  /** Markets swept without relocating because the relocating sweep would not fit. */
+  sweepsDowngraded: string[];
+  /** Markets nothing was sent for, left for the next pass. */
+  sweepsSkipped: string[];
+  /** The sweep gave up on the rest of the pass after repeated failures. */
+  sweepStoppedEarly: boolean;
 };
 
 /**
@@ -1187,7 +1221,9 @@ const describeMarketShape = (plan: MarketPlan): string =>
   `${plural(plan.seats, 'seat')}, ${plural(plan.interiorHoles, 'interior hole')}, ` +
   `${plural(plan.freeTailBlocks, 'free tail block')}, ` +
   `relocation budget ${plan.relocations}` +
-  (plan.relocationSkippedForCompute ? ' (relocation dropped: too costly)' : '');
+  (plan.needsOwnTransaction
+    ? ' (packed alone: rebuild too costly to share)'
+    : '');
 
 /**
  * A leg's estimate, naming the uncapped figure when the transaction ceiling
@@ -1275,6 +1311,187 @@ export function describeSweepFailure(
 }
 
 /**
+ * Sweep transactions that fail in a row before the sweep phase gives up on the
+ * pass. One market can fail for its own reasons; several in a row means the
+ * state we read is stale or something systemic is wrong, and burning
+ * signatures on it is worse than waiting for the next pass. Mirrors
+ * MAX_CONSECUTIVE_WRAPPER_FAILURES on the wrapper path.
+ */
+export const MAX_CONSECUTIVE_SWEEP_FAILURES = 3;
+
+export type SweepOutcome = {
+  /** Markets whose sweep landed, as the plan actually sent. */
+  swept: MarketPlan[];
+  /** Markets swept without relocating after the relocating sweep would not fit. */
+  downgraded: MarketPlan[];
+  /** Markets nothing was sent for this pass, with why. */
+  skipped: { plan: MarketPlan; reason: string }[];
+  signatures: string[];
+  /** The consecutive-failure guard tripped and the rest of the sweep was dropped. */
+  stoppedEarly: boolean;
+};
+
+/**
+ * Send a pass's sweep batches, isolating failures instead of abandoning the
+ * pass.
+ *
+ * A sweep batch that fails simulation used to throw, which ended the pass and
+ * left every market in every remaining batch uncollected - one market with an
+ * under-budgeted leg cost a whole pass. Instead:
+ *
+ * - a failing multi-leg batch is re-simulated leg by leg, the survivors go out
+ *   together (strictly smaller than the batch, so this terminates), and each
+ *   failing leg is handled on its own;
+ * - a failing single leg that was relocating is retried sweep-only, which is
+ *   an order of magnitude cheaper in compute and still collects the fees and
+ *   the free tail;
+ * - a leg that fails even then is skipped and named, and the pass goes on.
+ *
+ * Simulations are cheap (one RPC round trip, no signature); only sends cost
+ * anything, and no extra send is made for a failure.
+ */
+export async function sweepWithIsolation(
+  batches: readonly MarketPlan[][],
+  deps: {
+    budgetOf: (plans: readonly MarketPlan[]) => number;
+    simulate: (
+      plans: readonly MarketPlan[],
+      units: number,
+    ) => Promise<SimulationOutcome>;
+    send: (plans: readonly MarketPlan[], units: number) => Promise<string>;
+    shouldStop: () => boolean;
+    /** Awaited after every successful send, to pace transactions. */
+    sleep?: () => Promise<void>;
+    onSent?: (
+      plans: readonly MarketPlan[],
+      signature: string,
+      /** Batches still queued, so a long pass can report progress. */
+      remaining: number,
+    ) => void;
+    log?: (message: string) => void;
+    warn?: (message: string) => void;
+  },
+): Promise<SweepOutcome> {
+  const out: SweepOutcome = {
+    swept: [],
+    downgraded: [],
+    skipped: [],
+    signatures: [],
+    stoppedEarly: false,
+  };
+  const log = deps.log ?? (() => {});
+  const warn = deps.warn ?? (() => {});
+  const queue: MarketPlan[][] = batches.map((batch) => [...batch]);
+  let consecutiveFailures = 0;
+
+  const trySend = async (plans: readonly MarketPlan[]): Promise<boolean> => {
+    const units = deps.budgetOf(plans);
+    try {
+      const signature = await deps.send(plans, units);
+      out.swept.push(...plans);
+      out.signatures.push(signature);
+      deps.onSent?.(plans, signature, queue.length);
+      consecutiveFailures = 0;
+      await deps.sleep?.();
+      return true;
+    } catch (error) {
+      // A send that throws has not landed (the sender retries blockhash lag
+      // itself), so the markets are simply uncollected this pass.
+      warn(
+        `  sweep of ${plans.length} markets failed to send: ${safeStringify(error)}`,
+      );
+      for (const plan of plans)
+        out.skipped.push({ plan, reason: 'send failed' });
+      consecutiveFailures += 1;
+      return false;
+    }
+  };
+
+  // One leg that already failed on its own: relocation is the expensive part,
+  // so retry without it before giving the market up.
+  const retryWithoutRelocation = async (
+    plan: MarketPlan,
+    reason: string,
+  ): Promise<void> => {
+    if (plan.relocations === 0) {
+      out.skipped.push({ plan, reason });
+      warn(`  skipping ${plan.pubkey}: ${reason}`);
+      consecutiveFailures += 1;
+      return;
+    }
+    const fallback = asSweepOnly(plan);
+    const units = deps.budgetOf([fallback]);
+    const sim = await deps.simulate([fallback], units);
+    if (sim.err !== null && sim.err !== undefined) {
+      out.skipped.push({ plan, reason: `${reason}; sweep-only also failed` });
+      warn(
+        `  skipping ${plan.pubkey}: ${reason}, and the sweep-only retry failed too ` +
+          `(${safeStringify(sim.err)})`,
+      );
+      consecutiveFailures += 1;
+      return;
+    }
+    log(
+      `  ${plan.pubkey}: relocating sweep did not fit, retrying sweep-only ` +
+        `(${plan.interiorHoles} interior holes left for a later pass)`,
+    );
+    if (await trySend([fallback])) out.downgraded.push(fallback);
+  };
+
+  while (queue.length > 0) {
+    if (deps.shouldStop()) {
+      warn('Stopping before the next sweep transaction.');
+      out.stoppedEarly = true;
+      break;
+    }
+    if (consecutiveFailures >= MAX_CONSECUTIVE_SWEEP_FAILURES) {
+      warn(
+        `  ${consecutiveFailures} sweep transactions failed in a row; dropping the rest of ` +
+          `the sweep for this pass (${queue.length} batches, the next pass reads fresh state)`,
+      );
+      out.stoppedEarly = true;
+      break;
+    }
+    const batch = queue.shift()!;
+    const units = deps.budgetOf(batch);
+    const sim = await deps.simulate(batch, units);
+    if (sim.err === null || sim.err === undefined) {
+      await trySend(batch);
+      continue;
+    }
+    warn(`  ${describeSweepFailure(batch, units, sim)}`);
+    if (batch.length === 1) {
+      await retryWithoutRelocation(batch[0], safeStringify(sim.err));
+      continue;
+    }
+    // Find the legs that cannot pay for themselves. Every survivor goes out in
+    // one transaction, so an expensive market costs its batch one extra round
+    // of simulations, not the pass.
+    const survivors: MarketPlan[] = [];
+    const failed: MarketPlan[] = [];
+    for (const plan of batch) {
+      if (deps.shouldStop()) break;
+      const alone = await deps.simulate([plan], deps.budgetOf([plan]));
+      if (alone.err === null || alone.err === undefined) survivors.push(plan);
+      else failed.push(plan);
+    }
+    warn(
+      `  ${survivors.length}/${batch.length} legs simulate on their own; ` +
+        `isolating ${failed.length}`,
+    );
+    for (const plan of failed)
+      await retryWithoutRelocation(
+        plan,
+        'the leg does not simulate on its own',
+      );
+    // Strictly smaller than the batch (at least one leg failed), so the queue
+    // cannot cycle.
+    if (survivors.length > 0) queue.push(survivors);
+  }
+  return out;
+}
+
+/**
  * One core-side collection pass. Read-only unless `execute` is set.
  *
  * Ordering matters: cleans go first in a transaction that also sweeps, so the
@@ -1313,6 +1530,9 @@ export async function runCoreCollections(
     signatures: [],
     sweptMarkets: [],
     cleanStoppedEarly: false,
+    sweepsDowngraded: [],
+    sweepsSkipped: [],
+    sweepStoppedEarly: false,
   };
 
   console.log('Fetching core market accounts...');
@@ -1327,15 +1547,15 @@ export async function runCoreCollections(
   console.log(
     `${plans.length} markets read; ${expanders} excluded because defrag would expand them at the collector's expense`,
   );
-  const downgraded = plans.filter((plan) => plan.relocationSkippedForCompute);
-  if (downgraded.length > 0) {
+  const solo = plans.filter((plan) => plan.needsOwnTransaction);
+  if (solo.length > 0) {
     console.log(
-      `  ${downgraded.length} planned sweep-only instead: a relocating defrag needs a seat-tree ` +
-        'rebuild that does not fit one transaction',
+      `  ${solo.length} will be swept alone in a transaction: a seat-tree rebuild too costly to share`,
     );
-    for (const plan of downgraded)
+    for (const plan of solo)
       console.log(
-        `    ${plan.pubkey} ${plan.seats} seats, ${plan.orders} orders, ${plan.interiorHoles} interior holes left behind`,
+        `    ${plan.pubkey} ${plan.seats} seats, ${plan.orders} orders, ` +
+          `${plan.interiorHoles} interior holes, est ${uncappedSweepComputeUnits(plan)} CU`,
       );
   }
 
@@ -1539,13 +1759,22 @@ export async function runCoreCollections(
   const cleanInstruction = (order: CleanableOrder): Instruction =>
     createGlobalCleanInstruction(order, collector);
 
-  const sweepBatches = packInstructions(
-    sweepable,
-    sweepInstruction,
-    MAX_SWEEPS_PER_TX,
-    deps.measure,
-    sweepComputeUnits,
-  );
+  // A market flagged needsOwnTransaction gets the whole compute ceiling to
+  // itself; packing it with anything else would under-budget it (the point of
+  // the flag). Solo batches go first: they are the seat-heavy markets, and the
+  // sweep no longer risks the pass if one of them does not fit.
+  const sweepBatches = [
+    ...sweepable
+      .filter((plan) => plan.needsOwnTransaction)
+      .map((plan) => [plan]),
+    ...packInstructions(
+      sweepable.filter((plan) => !plan.needsOwnTransaction),
+      sweepInstruction,
+      MAX_SWEEPS_PER_TX,
+      deps.measure,
+      sweepComputeUnits,
+    ),
+  ];
   const cleanBatches = packInstructions(
     cleans,
     cleanInstruction,
@@ -1556,56 +1785,10 @@ export async function runCoreCollections(
     `Plan: ${sweepBatches.length} sweep transactions, ${cleanBatches.length} clean transactions`,
   );
 
-  type Work = {
-    instructions: Instruction[];
-    units: number;
-    label: string;
-    recovered: bigint;
-    reward: bigint;
-    /**
-     * Whether a simulation failure should abort the run. A sweep failing is a
-     * real problem and stops the run. Clean batches are handled separately (see
-     * cleanItems): a failed clean backs off global clean for the pass but never
-     * aborts, so they do not rely on this flag.
-     */
-    optional: boolean;
-    /**
-     * The orders behind a clean batch. Present only on clean work items, which
-     * are sent through sendCleanBatch; the first failure stops global clean for
-     * the rest of the pass.
-     */
-    cleanItems?: CleanableOrder[];
-    /** The markets behind a sweep work item. */
-    sweepItems?: MarketPlan[];
-  };
-  const work: Work[] = [
-    // Cleans first: cheap, and they free blocks a later sweep can truncate.
-    ...cleanBatches.map((batch) => ({
-      instructions: batch.map(cleanInstruction),
-      units: Math.min(MAX_COMPUTE_UNITS, CLEAN_CU_EACH * batch.length + 10_000),
-      label: `clean ${batch.length} orders`,
-      recovered: 0n,
-      reward: BigInt(batch.length) * BigInt(GAS_DEPOSIT_LAMPORTS),
-      optional: true,
-      cleanItems: batch,
-    })),
-    ...sweepBatches.map((batch) => ({
-      instructions: batch.map(sweepInstruction),
-      units: Math.min(
-        MAX_COMPUTE_UNITS,
-        batch.reduce((sum, plan) => sum + sweepComputeUnits(plan), 0),
-      ),
-      label: `sweep ${batch.length} markets`,
-      recovered: batch.reduce((sum, plan) => sum + plan.recoveredLamports, 0n),
-      reward: 0n,
-      optional: false,
-      sweepItems: batch,
-    })),
-  ];
-
   if (!options.execute) {
     console.log(
-      `Dry run: ${work.length} transactions would be sent. Add --execute to submit.`,
+      `Dry run: ${sweepBatches.length + cleanBatches.length} transactions would be sent. ` +
+        'Add --execute to submit.',
     );
     return result;
   }
@@ -1696,61 +1879,77 @@ export async function runCoreCollections(
     return simulateAndSendCleans(survivors);
   };
 
+  // Cleans first: cheap, and they free blocks a later sweep can truncate.
   // Once a clean transaction fails, stop trying to clean for the rest of this
   // pass. The book is churning or an order raced; rather than burn signatures
   // retrying within the same pass, back off and let the next pass start over
   // from a fresh read. Only global clean stops - the sweep still runs.
-  let cleanPhaseStopped = false;
-
-  for (const [index, item] of work.entries()) {
+  for (const [index, batch] of cleanBatches.entries()) {
     if (options.shouldStop()) {
       console.warn('Stopping before the next transaction.');
       break;
     }
-    if (item.cleanItems) {
-      if (cleanPhaseStopped) continue;
-      const sent = await sendCleanBatch(item.cleanItems);
-      if (!sent) {
-        cleanPhaseStopped = true;
-        result.cleanStoppedEarly = true;
-        console.warn(
-          '  a clean transaction failed; stopping global clean for this pass (the next pass retries from a fresh read)',
-        );
-      }
-      continue;
+    if (!(await sendCleanBatch(batch))) {
+      result.cleanStoppedEarly = true;
+      console.warn(
+        '  a clean transaction failed; stopping global clean for this pass (the next pass retries from a fresh read)',
+      );
+      break;
     }
-    const simulation = await deps.simulate(
-      item.instructions,
-      item.units,
-      MAX_LOADED_ACCOUNTS_DATA_SIZE,
-    );
-    if (simulation.err !== null && simulation.err !== undefined) {
-      const detail =
-        item.sweepItems === undefined
-          ? `${item.label}: ${safeStringify(simulation.err)}`
-          : describeSweepFailure(item.sweepItems, item.units, simulation);
-      if (!item.optional) throw new Error(detail);
-      console.warn(`  skipping ${detail}`);
-      continue;
-    }
-    const signature = await deps.buildAndSend(
-      item.instructions,
-      item.units,
-      MAX_LOADED_ACCOUNTS_DATA_SIZE,
-    );
-    result.transactionsSent += 1;
-    result.recoveredLamports += item.recovered;
-    result.cleanRewardLamports += item.reward;
-    result.signatures.push(signature);
-    if (item.sweepItems !== undefined) {
-      const sweptMarkets = item.sweepItems.map((plan) => plan.pubkey);
-      result.sweptMarkets.push(...sweptMarkets);
-      options.onMarketsSwept?.(sweptMarkets);
-    }
+    if (index + 1 < cleanBatches.length) await deps.sleep(options.delayMs);
+  }
+
+  // Then the sweeps. A failing batch isolates its bad legs and a market that
+  // cannot afford to relocate is retried sweep-only, so one market can no
+  // longer cost the pass (see sweepWithIsolation).
+  const sweepIxs = (plans: readonly MarketPlan[]): Instruction[] =>
+    plans.map(sweepInstruction);
+  const outcome = await sweepWithIsolation(sweepBatches, {
+    budgetOf: (plans) =>
+      Math.min(
+        MAX_COMPUTE_UNITS,
+        plans.reduce((sum, plan) => sum + sweepComputeUnits(plan), 0),
+      ),
+    simulate: (plans, units) =>
+      deps.simulate(sweepIxs(plans), units, MAX_LOADED_ACCOUNTS_DATA_SIZE),
+    send: (plans, units) =>
+      deps.buildAndSend(sweepIxs(plans), units, MAX_LOADED_ACCOUNTS_DATA_SIZE),
+    shouldStop: options.shouldStop,
+    sleep: () => deps.sleep(options.delayMs),
+    onSent: (plans, signature, remaining) => {
+      const recovered = plans.reduce(
+        (sum, plan) => sum + plan.recoveredLamports,
+        0n,
+      );
+      result.transactionsSent += 1;
+      result.recoveredLamports += recovered;
+      result.signatures.push(signature);
+      const markets = plans.map((plan) => plan.pubkey);
+      result.sweptMarkets.push(...markets);
+      options.onMarketsSwept?.(markets);
+      console.log(
+        `sweep ${plans.length} markets: ${Number(recovered) / 1e9} SOL, ${signature}` +
+          (remaining > 0 ? ` (${remaining} batches left)` : ''),
+      );
+    },
+    log: (message) => console.log(message),
+    warn: (message) => console.warn(message),
+  });
+  result.sweepsDowngraded = outcome.downgraded.map((plan) => plan.pubkey);
+  result.sweepsSkipped = outcome.skipped.map(({ plan }) => plan.pubkey);
+  result.sweepStoppedEarly = outcome.stoppedEarly;
+  if (outcome.downgraded.length > 0 || outcome.skipped.length > 0) {
     console.log(
-      `[${index + 1}/${work.length}] ${item.label}: ${Number(item.recovered + item.reward) / 1e9} SOL, ${signature}`,
+      `Sweep: ${outcome.swept.length} markets swept` +
+        (outcome.downgraded.length > 0
+          ? `, ${outcome.downgraded.length} swept sweep-only after a relocating sweep would not fit`
+          : '') +
+        (outcome.skipped.length > 0
+          ? `, ${outcome.skipped.length} skipped for the next pass`
+          : ''),
     );
-    if (index + 1 < work.length) await deps.sleep(options.delayMs);
+    for (const { plan, reason } of outcome.skipped)
+      console.log(`  skipped ${plan.pubkey}: ${reason}`);
   }
   return result;
 }
