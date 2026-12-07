@@ -55,6 +55,7 @@ export const ORIGINATING_PROTOCOL_IDS = {
   A2rCQdCqQB4wu72x9Q7iq1QugtdZmcyWsiSPfgfZzu2u: 'jupiter', // perps keeper
   AJooF3xRkSx1PUC5Y9dNZHy9LMHcx5xKhPxj4iW4jepf: 'jupiter', // perps keeper
   HAWK3BVnwptKRFYfVoVGhBc2TYxpyG9jmAbkHeW9tyKE: 'hawkfi', // LP management signer
+  Moook87DzJ25dELx3LXJ3dnu5a4ERVFwKo1PWWF4p7Y: 'cow',
 } as const;
 
 /**
