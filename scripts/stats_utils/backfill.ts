@@ -13,6 +13,7 @@ import {
 } from '../../client/ts/src/aggregators';
 import { extractProgramDataLogs } from '../../client/ts/src/utils/programLogs';
 import { PROGRAM_ID } from '../../client/ts/src/manifest';
+import { resolveAccountKeys } from '../../client/ts/src/utils/transactionInstructions';
 
 const fillDiscriminant = genAccDiscriminator('manifest::logs::FillLog');
 
@@ -124,7 +125,11 @@ export const parseTransactionForFills = async (
 
   const invokedProgramIds = getInvokedProgramIds(tx);
   aggregator = detectAggregatorFromKeys(invokedProgramIds);
-  originatingProtocol = resolveOriginatingProtocol(invokedProgramIds, signers);
+  originatingProtocol = resolveOriginatingProtocol(
+    invokedProgramIds,
+    signers,
+    resolveAccountKeys(tx),
+  );
 
   const programDatas = extractProgramDataLogs(
     tx.meta.logMessages,

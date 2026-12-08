@@ -19,6 +19,7 @@ import * as promClient from 'prom-client';
 import { FillLogResult } from './types';
 import { extractProgramDataLogs } from './utils/programLogs';
 import { recordManifestInstructionMetrics } from './utils/instructionMetrics';
+import { resolveAccountKeys } from './utils/transactionInstructions';
 import {
   detectAggregatorFromKeys,
   resolveOriginatingProtocol,
@@ -440,7 +441,11 @@ function detectOriginatingProtocol(
   signers: string[] | undefined,
 ): string | undefined {
   try {
-    return resolveOriginatingProtocol(getInvokedProgramIds(tx), signers);
+    return resolveOriginatingProtocol(
+      getInvokedProgramIds(tx),
+      signers,
+      resolveAccountKeys(tx),
+    );
   } catch (error) {
     console.warn('Error detecting originating protocol:', error);
     // Fall back to undefined if we can't detect the originating protocol
