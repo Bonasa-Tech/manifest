@@ -17,6 +17,7 @@ import {
 } from '@/../../client/ts/src/aggregators';
 import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from '@solana/spl-token';
 import { createVerificationFetch } from './stats_utils/verificationFetch';
+import { resolveAccountKeys } from '@/../../client/ts/src/utils/transactionInstructions';
 
 const MARKET_VERIFY_CONCURRENCY = 10;
 const fetchVerificationPage = createVerificationFetch();
@@ -396,6 +397,7 @@ const parseTransactionForFills = async (
       originatingProtocol = resolveOriginatingProtocol(
         invokedProgramIds,
         signers,
+        resolveAccountKeys(tx),
       );
     } catch (error) {
       console.warn(logPrefix, 'Error detecting aggregator/protocol:', error);

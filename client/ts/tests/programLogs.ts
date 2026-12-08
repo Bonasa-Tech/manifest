@@ -92,6 +92,11 @@ describe('program log attribution', () => {
     assert.equal(detectAggregatorFromKeys(getInvokedProgramIds(tx)), 'Jupiter');
   });
 
+  it('attributes bloXroute router invocations', () => {
+    const bloxroute = 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD';
+    assert.equal(detectAggregatorFromKeys([bloxroute]), 'bloXroute');
+  });
+
   it('attributes protocols that sign rather than invoke', () => {
     // Relay's solver signs the transaction directly; it is never an invoked
     // program, so invoked program ids alone can never tag it.
@@ -101,5 +106,17 @@ describe('program log attribution', () => {
     // A protocol program still wins over the signers.
     const kamino = 'LiMoM9rMhrdYrfzUCxQppvxCSG1FcrUK9G8uLq4A1GF';
     assert.equal(resolveOriginatingProtocol([kamino], [relaySigner]), 'kamino');
+
+    const wintermuteSigner = 'MfDuWeqSHEqTFVYZ7LoexgAK9dxk7cy4DFJWjWMGVWa';
+    assert.equal(
+      resolveOriginatingProtocol([OTHER], [wintermuteSigner]),
+      'wintermute',
+    );
+
+    const solflareFeeVault = '2rbMgYvzAb3xDk6vXrzKkY3VwsmyDZsJTkvB3JJYsRzA';
+    assert.equal(
+      resolveOriginatingProtocol([OTHER], undefined, [solflareFeeVault]),
+      'solflare',
+    );
   });
 });

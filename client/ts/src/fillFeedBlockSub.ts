@@ -18,6 +18,7 @@ import {
 import { FillLogResult } from './types';
 import { extractProgramDataLogs } from './utils/programLogs';
 import { recordManifestInstructionMetrics } from './utils/instructionMetrics';
+import { resolveAccountKeys } from './utils/transactionInstructions';
 
 // For live monitoring of the fill feed. For a more complete look at fill
 // history stats, need to index all trades.
@@ -315,6 +316,7 @@ export class FillFeedBlockSub {
     const originatingProtocol = resolveOriginatingProtocol(
       invokedProgramIds,
       signers,
+      resolveAccountKeys(tx),
     );
 
     const messages: string[] = tx.meta.logMessages;

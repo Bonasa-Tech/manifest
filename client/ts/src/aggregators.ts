@@ -18,6 +18,7 @@ export const AGGREGATOR_PROGRAM_IDS = {
   Sett1erwx2eqT5A8uvu8GBxDFT2W5TNnhirL7hLmb8m: '0x',
   bung5E8oYryGA7d2ivgoe1spoZRS88cvcwoK23TtExg: 'Bungee',
   '2DAtv2URAcb9ZHVMHEB8E3TFBTk9PoNSYknjq8DVr69c': 'Magpie',
+  BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD: 'bloXroute',
 } as const;
 
 /**
@@ -56,6 +57,16 @@ export const ORIGINATING_PROTOCOL_IDS = {
   AJooF3xRkSx1PUC5Y9dNZHy9LMHcx5xKhPxj4iW4jepf: 'jupiter', // perps keeper
   HAWK3BVnwptKRFYfVoVGhBc2TYxpyG9jmAbkHeW9tyKE: 'hawkfi', // LP management signer
   Moook87DzJ25dELx3LXJ3dnu5a4ERVFwKo1PWWF4p7Y: 'cow',
+  MfDuWeqSHEqTFVYZ7LoexgAK9dxk7cy4DFJWjWMGVWa: 'wintermute', // automated liquidity signer
+} as const;
+
+/**
+ * Non-signing accounts whose use identifies an originating protocol. Keep
+ * these separate from program and signer ids: these accounts are expected to
+ * appear in the transaction account list rather than in an invocation log.
+ */
+export const ORIGINATING_PROTOCOL_ACCOUNT_IDS = {
+  '2rbMgYvzAb3xDk6vXrzKkY3VwsmyDZsJTkvB3JJYsRzA': 'solflare', // swap fee vault
 } as const;
 
 /**
@@ -153,11 +164,26 @@ export function detectAggregatorFromKeys(
 export function resolveOriginatingProtocol(
   invokedProgramIds: string[],
   signers?: string[],
+  accountKeys?: string[],
 ): string | undefined {
   return (
     detectOriginatingProtocolFromKeys(invokedProgramIds) ??
-    detectOriginatingProtocolFromKeys(signers ?? [])
+    detectOriginatingProtocolFromKeys(signers ?? []) ??
+    detectOriginatingProtocolAccountFromKeys(accountKeys ?? [])
   );
+}
+
+function detectOriginatingProtocolAccountFromKeys(
+  accountKeys: string[],
+): string | undefined {
+  for (const accountKey of accountKeys) {
+    const protocol =
+      ORIGINATING_PROTOCOL_ACCOUNT_IDS[
+        accountKey as keyof typeof ORIGINATING_PROTOCOL_ACCOUNT_IDS
+      ];
+    if (protocol) return protocol;
+  }
+  return undefined;
 }
 
 /**
