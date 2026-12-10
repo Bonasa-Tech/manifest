@@ -19,6 +19,7 @@ export const AGGREGATOR_PROGRAM_IDS = {
   bung5E8oYryGA7d2ivgoe1spoZRS88cvcwoK23TtExg: 'Bungee',
   '2DAtv2URAcb9ZHVMHEB8E3TFBTk9PoNSYknjq8DVr69c': 'Magpie',
   BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD: 'bloXroute',
+  cqXpiki8fwAWY72xtzqPLmstzf3MZ4kjJBhRatZrWMs: 'Carbium',
 } as const;
 
 /**
