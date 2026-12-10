@@ -9,9 +9,52 @@ use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
 use solana_program::{pubkey, pubkey::Pubkey};
+use solana_program_test::ProgramTestContext;
 use solana_signer::Signer;
+use solana_transaction::Transaction;
 use spl_associated_token_account::get_associated_token_address;
-use std::{rc::Rc, str::FromStr};
+use std::{cell::RefMut, rc::Rc, str::FromStr};
+
+/// Report the whole transaction cost, including the 150-CU compute-budget
+/// instruction, then execute the same transaction. Keeping the accounting at
+/// transaction level avoids mixing runtime log costs with simulation totals.
+async fn measure_and_send(
+    test_fixture: &TestFixture,
+    name: &str,
+    instructions: &[Instruction],
+    payer: &Pubkey,
+    signers: &[&Keypair],
+) -> anyhow::Result<u64> {
+    let units_consumed = {
+        let mut context: RefMut<ProgramTestContext> = test_fixture.context.borrow_mut();
+        let blockhash = context.get_new_latest_blockhash().await?;
+        let transaction =
+            Transaction::new_signed_with_payer(instructions, Some(payer), signers, blockhash);
+        let simulation = context
+            .banks_client
+            .simulate_transaction(transaction)
+            .await?;
+        if let Some(Err(error)) = simulation.result {
+            panic!(
+                "{name} simulation failed: {error:?}\nlogs: {:?}",
+                simulation.simulation_details
+            );
+        }
+        simulation
+            .simulation_details
+            .expect("simulation details present")
+            .units_consumed
+    };
+    println!("CU {name}: {units_consumed}");
+    send_tx_with_retry(
+        Rc::clone(&test_fixture.context),
+        instructions,
+        Some(payer),
+        signers,
+    )
+    .await?;
+    Ok(units_consumed)
+}
 
 #[tokio::test]
 async fn reverse_coalesce() -> anyhow::Result<()> {
@@ -48,10 +91,11 @@ async fn reverse_coalesce() -> anyhow::Result<()> {
     );
     let limit_instruction = ComputeBudgetInstruction::set_compute_unit_limit(1_400_000);
 
-    send_tx_with_retry(
-        Rc::clone(&test_fixture.context),
+    measure_and_send(
+        &test_fixture,
+        "reverse_coalesce",
         &[limit_instruction, swap_ix],
-        Some(&second_payer),
+        &second_payer,
         &[&second_payer_keypair],
     )
     .await?;
@@ -116,10 +160,11 @@ async fn reverse_coalesce_usdt() -> anyhow::Result<()> {
     );
     let limit_instruction = ComputeBudgetInstruction::set_compute_unit_limit(1_400_000);
 
-    send_tx_with_retry(
-        Rc::clone(&test_fixture.context),
+    measure_and_send(
+        &test_fixture,
+        "reverse_coalesce_usdt",
         &[limit_instruction, swap_ix],
-        Some(&second_payer),
+        &second_payer,
         &[&second_payer_keypair],
     )
     .await?;
