@@ -97,6 +97,11 @@ describe('program log attribution', () => {
     assert.equal(detectAggregatorFromKeys([bloxroute]), 'bloXroute');
   });
 
+  it('attributes Carbium router invocations', () => {
+    const carbium = 'cqXpiki8fwAWY72xtzqPLmstzf3MZ4kjJBhRatZrWMs';
+    assert.equal(detectAggregatorFromKeys([carbium]), 'Carbium');
+  });
+
   it('attributes protocols that sign rather than invoke', () => {
     // Relay's solver signs the transaction directly; it is never an invoked
     // program, so invoked program ids alone can never tag it.
