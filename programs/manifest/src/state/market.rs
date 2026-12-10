@@ -1294,32 +1294,102 @@ impl<
             let maker_sequence_number = maker_order.get_sequence_number();
             let maker_trader_index: DataIndex = maker_order.get_trader_index();
             let matched_price: QuoteAtomsPerBaseAtom = maker_order.get_price();
-            let base_atoms_limit = match remaining_quote_atoms {
-                Some(quote_atoms) => {
-                    // Round down so even a partial fill rounded up in quote fits.
-                    // A dust price can make the budget's base equivalent exceed u64.
-                    let affordable = matched_price
-                        .checked_base_for_quote(quote_atoms, false)
-                        .unwrap_or(BaseAtoms::new(u64::MAX));
-                    if affordable == BaseAtoms::ZERO {
-                        break;
-                    }
-                    affordable
-                }
-                None => remaining_base_atoms,
-            };
-            let did_fully_match_resting_order =
-                base_atoms_limit >= maker_order.get_num_base_atoms();
-            let base_atoms_traded = base_atoms_limit.min(maker_order.get_num_base_atoms());
+            let maker_base_atoms: BaseAtoms = maker_order.get_num_base_atoms();
             let maker_order_type: OrderType = maker_order.get_order_type();
-            let maker_price_reverse: Result<QuoteAtomsPerBaseAtom, _> = maker_order.reverse_price();
+            let is_global: bool = maker_order.is_global();
+            let is_maker_reverse: bool = maker_order.is_reversible();
+            let maker_reverse_spread: u16 = maker_order.get_reverse_spread();
 
-            // on full fill: round in favor of the taker
-            // on partial fill: round in favor of the maker
-            let quote_atoms_traded: QuoteAtoms = matched_price.checked_quote_for_base(
-                base_atoms_traded,
-                is_bid != did_fully_match_resting_order,
-            )?;
+            #[cfg(feature = "certora")]
+            let (did_fully_match_resting_order, base_atoms_traded, quote_atoms_traded) = {
+                let base_atoms_limit = match remaining_quote_atoms {
+                    Some(quote_atoms) => {
+                        // Round down so even a partial fill rounded up in quote fits.
+                        // A dust price can make the budget's base equivalent exceed u64.
+                        let affordable = matched_price
+                            .checked_base_for_quote(quote_atoms, false)
+                            .unwrap_or(BaseAtoms::new(u64::MAX));
+                        if affordable == BaseAtoms::ZERO {
+                            break;
+                        }
+                        affordable
+                    }
+                    None => remaining_base_atoms,
+                };
+                let did_fully_match = base_atoms_limit >= maker_base_atoms;
+                let base_traded = base_atoms_limit.min(maker_base_atoms);
+                // on full fill: round in favor of the taker
+                // on partial fill: round in favor of the maker
+                let quote_traded =
+                    matched_price.checked_quote_for_base(base_traded, is_bid != did_fully_match)?;
+                (did_fully_match, base_traded, quote_traded)
+            };
+
+            #[cfg(not(feature = "certora"))]
+            let (did_fully_match_resting_order, base_atoms_traded, quote_atoms_traded) =
+                match remaining_quote_atoms {
+                    Some(quote_atoms) => {
+                        if matched_price == QuoteAtomsPerBaseAtom::ZERO {
+                            break;
+                        }
+                        // A full fill requires quote_atoms * D18 >= maker_base * price,
+                        // i.e. quote_atoms >= ceil(maker_base * price / D18). Checking
+                        // that with a single multiply avoids dividing on every level
+                        // except the final partial fill.
+                        let full_fill = matched_price
+                            .checked_quote_for_base_floor_and_rem(maker_base_atoms)
+                            .ok()
+                            .and_then(|(floor, has_rem)| {
+                                floor
+                                    .checked_add(u64::from(has_rem))
+                                    .filter(|&ceil| quote_atoms.as_u64() >= ceil)
+                                    .map(|ceil| (floor, ceil))
+                            });
+                        if let Some((floor_quote, ceil_quote)) = full_fill {
+                            (
+                                true,
+                                maker_base_atoms,
+                                QuoteAtoms::new(if is_bid { floor_quote } else { ceil_quote }),
+                            )
+                        } else {
+                            let (affordable, quote_traded) = if is_bid {
+                                match matched_price.checked_base_for_quote_and_debit(quote_atoms) {
+                                    Ok((base, debit)) => (base, debit),
+                                    Err(_) => (
+                                        BaseAtoms::new(u64::MAX),
+                                        matched_price.checked_quote_for_base(
+                                            BaseAtoms::new(u64::MAX),
+                                            true,
+                                        )?,
+                                    ),
+                                }
+                            } else {
+                                let base = matched_price
+                                    .checked_base_for_quote(quote_atoms, false)
+                                    .unwrap_or(BaseAtoms::new(u64::MAX));
+                                let quote = matched_price.checked_quote_for_base(base, false)?;
+                                (base, quote)
+                            };
+                            if affordable == BaseAtoms::ZERO {
+                                break;
+                            }
+                            (false, affordable, quote_traded)
+                        }
+                    }
+                    None => {
+                        let did_fully_match = remaining_base_atoms >= maker_base_atoms;
+                        let base_traded = if did_fully_match {
+                            maker_base_atoms
+                        } else {
+                            remaining_base_atoms
+                        };
+                        // on full fill: round in favor of the taker
+                        // on partial fill: round in favor of the maker
+                        let quote_traded = matched_price
+                            .checked_quote_for_base(base_traded, is_bid != did_fully_match)?;
+                        (did_fully_match, base_traded, quote_traded)
+                    }
+                };
 
             // If it is a global order, just in time bring the funds over, or
             // remove from the tree and continue on to the next order.
@@ -1327,10 +1397,6 @@ impl<
                 .get_value()
                 .trader;
             let taker: Pubkey = get_helper_seat(dynamic, trader_index).get_value().trader;
-            let is_global: bool = maker_order.is_global();
-            let is_maker_reverse: bool = maker_order.is_reversible();
-
-            let maker_reverse_spread: u16 = maker_order.get_reverse_spread();
 
             if is_global {
                 let global_trade_accounts_opt: &Option<GlobalTradeAccounts> = if is_bid {
@@ -1409,15 +1475,16 @@ impl<
             // only the number of atoms required for the trade were brought
             // over.  The extra one that is no longer needed for taker rounding
             // is not brought over, so dont credit the maker for it.
-            if !is_bid && !is_global {
-                // These are only used when is_bid.
+            // On a full bid fill, quote_atoms_traded already equals
+            // ceil(maker_base_atoms * price) and the remaining allocation is
+            // zero, so the bonus is always zero.
+            if !is_bid && !is_global && !did_fully_match_resting_order {
+                // These are only used when !is_bid.
                 let previous_maker_quote_atoms_allocated: QuoteAtoms =
-                    matched_price.checked_quote_for_base(maker_order.get_num_base_atoms(), true)?;
+                    matched_price.checked_quote_for_base(maker_base_atoms, true)?;
                 let new_maker_quote_atoms_allocated: QuoteAtoms = matched_price
                     .checked_quote_for_base(
-                        maker_order
-                            .get_num_base_atoms()
-                            .checked_sub(base_atoms_traded)?,
+                        maker_base_atoms.checked_sub(base_atoms_traded)?,
                         true,
                     )?;
                 let bonus_atom_or_zero: QuoteAtoms = previous_maker_quote_atoms_allocated
@@ -1549,8 +1616,25 @@ impl<
             // This is non-trivial because in order to prevent tons of orders
             // filling the books on partial fills, we coalesce on top of book.
             if is_maker_reverse {
+                let maker_price_reverse = if is_bid {
+                    RestingOrder::reverse_price_on_side::<false>(
+                        matched_price,
+                        maker_order_type,
+                        maker_reverse_spread,
+                    )
+                } else {
+                    RestingOrder::reverse_price_on_side::<true>(
+                        matched_price,
+                        maker_order_type,
+                        maker_reverse_spread,
+                    )
+                };
                 if let Ok(price_reverse) = maker_price_reverse {
-                    let num_base_atoms_reverse: BaseAtoms = if is_bid {
+                    #[cfg(feature = "certora")]
+                    let (num_base_atoms_reverse, fresh_reverse_quote_debit): (
+                        BaseAtoms,
+                        Option<QuoteAtoms>,
+                    ) = if is_bid {
                         // Maker is now buying with the exact number of quote atoms.
                         // Do not round_up because there might not be enough atoms
                         // for that. An exact size beyond u64::MAX base atoms is
@@ -1558,11 +1642,32 @@ impl<
                         // order can never fail the taker's fill; the capped
                         // order still rounds up to at most the received quote
                         // when it is debited below.
-                        price_reverse
-                            .checked_base_for_quote(quote_atoms_traded, false)
-                            .unwrap_or(BaseAtoms::new(u64::MAX))
+                        (
+                            price_reverse
+                                .checked_base_for_quote(quote_atoms_traded, false)
+                                .unwrap_or(BaseAtoms::new(u64::MAX)),
+                            None,
+                        )
                     } else {
-                        base_atoms_traded
+                        (base_atoms_traded, None)
+                    };
+                    #[cfg(not(feature = "certora"))]
+                    let (num_base_atoms_reverse, fresh_reverse_quote_debit): (
+                        BaseAtoms,
+                        Option<QuoteAtoms>,
+                    ) = if is_bid {
+                        // Maker is now buying with the exact number of quote atoms.
+                        // Compute both floor(quote * D18 / price_reverse) and
+                        // ceil(base * price_reverse / D18) in a single division.
+                        // An exact size beyond u64::MAX base atoms is capped rather
+                        // than propagated so a resting reverse order can never fail
+                        // the taker's fill.
+                        match price_reverse.checked_base_for_quote_and_debit(quote_atoms_traded) {
+                            Ok((base, debit)) => (base, Some(debit)),
+                            Err(_) => (BaseAtoms::new(u64::MAX), None),
+                        }
+                    } else {
+                        (base_atoms_traded, None)
                     };
 
                     let mut coalesced: bool = false;
@@ -1662,8 +1767,10 @@ impl<
                         }
                     }
                     if !coalesced && is_bid {
-                        reverse_quote_atoms_debited =
-                            num_base_atoms_reverse.checked_mul(price_reverse, true)?;
+                        reverse_quote_atoms_debited = match fresh_reverse_quote_debit {
+                            Some(debit) => debit,
+                            None => num_base_atoms_reverse.checked_mul(price_reverse, true)?,
+                        };
                     }
 
                     // If there was 1 atom and because taker rounding is in effect,
