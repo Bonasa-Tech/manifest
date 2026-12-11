@@ -200,23 +200,32 @@ impl RestingOrder {
         self.order_type.is_reversible()
     }
 
-    pub fn reverse_price(&self) -> Result<QuoteAtomsPerBaseAtom, PriceConversionError> {
-        let base = match self.order_type {
+    #[inline(always)]
+    pub(crate) fn reverse_price_on_side<const MAKER_IS_BID: bool>(
+        price: QuoteAtomsPerBaseAtom,
+        order_type: OrderType,
+        reverse_spread: u16,
+    ) -> Result<QuoteAtomsPerBaseAtom, PriceConversionError> {
+        let base = match order_type {
             OrderType::Reverse => 100_000_u32,
             OrderType::ReverseTight => 100_000_000_u32,
-            _ => return Ok(self.price),
+            _ => return Ok(price),
         };
 
-        if self.get_is_bid() {
-            // Bid @P * (1 - spread) --> Ask @P
-            // equivalent to
+        if MAKER_IS_BID {
             // Bid @P --> Ask @P / (1 - spread)
-            self.price
-                .checked_multiply_rational(base, base - self.reverse_spread as u32, false)
+            price.checked_multiply_rational(base, base - reverse_spread as u32, false)
         } else {
             // Ask @P --> Bid @P * (1 - spread)
-            self.price
-                .checked_multiply_rational(base - self.reverse_spread as u32, base, true)
+            price.checked_multiply_rational(base - reverse_spread as u32, base, true)
+        }
+    }
+
+    pub fn reverse_price(&self) -> Result<QuoteAtomsPerBaseAtom, PriceConversionError> {
+        if self.get_is_bid() {
+            Self::reverse_price_on_side::<true>(self.price, self.order_type, self.reverse_spread)
+        } else {
+            Self::reverse_price_on_side::<false>(self.price, self.order_type, self.reverse_spread)
         }
     }
 
@@ -295,9 +304,7 @@ impl PartialEq for RestingOrder {
         }
         if self.order_type.is_reversible() {
             // Allow off by 1 for reverse orders to enable coalescing. Otherwise there is a back and forth that fragments into many orders.
-            self.price == other.price
-                || u64_slice_to_u128(self.price.inner) + 1 == u64_slice_to_u128(other.price.inner)
-                || u64_slice_to_u128(self.price.inner) - 1 == u64_slice_to_u128(other.price.inner)
+            u64_slice_to_u128(self.price.inner).abs_diff(u64_slice_to_u128(other.price.inner)) <= 1
         } else {
             // Only used in equality check of lookups, so we can ignore size, seqnum, ...
             self.price == other.price

@@ -4552,6 +4552,8 @@ async fn ljitsps_test() -> anyhow::Result<()> {
 
 // Both 32-order sweeps exceeded 104,000 CU before block reuse and the
 // reverse-price arithmetic change. The sBPF v3 ceilings catch that regression.
+const NUM_REVERSE_ORDERS: u32 = 32;
+
 #[tokio::test]
 async fn swap_across_many_reverse_orders_cu_test() -> anyhow::Result<()> {
     check_reverse_sweep_cu(OrderType::Reverse, 10_000, 100_000).await
@@ -4562,18 +4564,43 @@ async fn swap_across_many_reverse_tight_orders_cu_test() -> anyhow::Result<()> {
     check_reverse_sweep_cu(OrderType::ReverseTight, 50_000, 100_000).await
 }
 
-/// Sweep full fills at distinct prices so each maker rests a fresh reverse bid.
-async fn check_reverse_sweep_cu(
-    order_type: OrderType,
-    spread: u32,
-    cu_ceiling: u32,
-) -> anyhow::Result<()> {
-    use hypertree::HyperTreeValueIteratorTrait;
-    use solana_compute_budget_interface::ComputeBudgetInstruction;
+#[tokio::test]
+async fn batch_update_across_many_reverse_orders_cu_test() -> anyhow::Result<()> {
+    check_reverse_batch_update_cu(OrderType::Reverse, 10_000, 100_000).await
+}
 
-    const NUM_REVERSE_ORDERS: u32 = 32;
+/// Return the whole-transaction cost, including the compute-budget instruction.
+/// Using one accounting level keeps commit and PR descriptions from comparing
+/// a program log on one side with a simulation total on the other.
+async fn simulate_cu(
+    test_fixture: &TestFixture,
+    instructions: &[Instruction],
+    payer: &Pubkey,
+    signers: &[&Keypair],
+) -> u64 {
+    let mut context: RefMut<ProgramTestContext> = test_fixture.context.borrow_mut();
+    let blockhash = context.get_new_latest_blockhash().await.unwrap();
+    let transaction =
+        Transaction::new_signed_with_payer(instructions, Some(payer), signers, blockhash);
+    let simulation = context
+        .banks_client
+        .simulate_transaction(transaction)
+        .await
+        .unwrap();
+    if let Some(Err(error)) = &simulation.result {
+        panic!(
+            "reverse sweep simulation failed: {error:?}\nlogs: {:?}",
+            simulation.simulation_details
+        );
+    }
+    simulation
+        .simulation_details
+        .expect("simulation details present")
+        .units_consumed
+}
 
-    let mut test_fixture: TestFixture = TestFixture::new().await;
+async fn setup_reverse_sweep(order_type: OrderType, spread: u32) -> anyhow::Result<TestFixture> {
+    let mut test_fixture = TestFixture::new().await;
     test_fixture.claim_seat().await?;
 
     // Maker inventory: enough SOL to back every reverse ask and plenty of quote
@@ -4600,8 +4627,23 @@ async fn check_reverse_sweep_cu(
             .await?;
     }
 
-    let orders_before: usize = test_fixture.market_fixture.get_resting_orders().await.len();
-    assert_eq!(orders_before, NUM_REVERSE_ORDERS as usize);
+    assert_eq!(
+        test_fixture.market_fixture.get_resting_orders().await.len(),
+        NUM_REVERSE_ORDERS as usize
+    );
+    Ok(test_fixture)
+}
+
+/// Sweep full fills at distinct prices so each maker rests a fresh reverse bid.
+async fn check_reverse_sweep_cu(
+    order_type: OrderType,
+    spread: u32,
+    cu_ceiling: u32,
+) -> anyhow::Result<()> {
+    use hypertree::HyperTreeValueIteratorTrait;
+    use solana_compute_budget_interface::ComputeBudgetInstruction;
+
+    let mut test_fixture = setup_reverse_sweep(order_type, spread).await?;
 
     // Fund the taker's external wallet with more quote than the whole ask side is
     // worth (each 1-SOL ask at price p costs p * 1e9 quote atoms; the whole book is
@@ -4637,45 +4679,26 @@ async fn check_reverse_sweep_cu(
     // Measure with the maximum transaction budget so regressions report the
     // actual CU cost even when the sweep exceeds the regression ceiling.
     let measure_limit_ix: Instruction = ComputeBudgetInstruction::set_compute_unit_limit(1_400_000);
-    let units_consumed: u64 = {
-        let mut context: RefMut<ProgramTestContext> = test_fixture.context.borrow_mut();
-        let blockhash: solana_program::hash::Hash =
-            context.get_new_latest_blockhash().await.unwrap();
-        let sim_tx: Transaction = Transaction::new_signed_with_payer(
-            &[measure_limit_ix, swap_ix.clone()],
-            Some(&payer),
-            &[&payer_keypair],
-            blockhash,
-        );
-        let sim = context
-            .banks_client
-            .simulate_transaction(sim_tx)
-            .await
-            .unwrap();
-        // Surface any simulation failure as a test failure with its logs.
-        if let Some(Err(e)) = &sim.result {
-            panic!(
-                "swap simulation failed: {:?}\nlogs: {:?}",
-                e, sim.simulation_details
-            );
-        }
-        sim.simulation_details
-            .expect("simulation details present")
-            .units_consumed
-    };
+    let transaction_units = simulate_cu(
+        &test_fixture,
+        &[measure_limit_ix, swap_ix.clone()],
+        &payer,
+        &[&payer_keypair],
+    )
+    .await;
 
     println!(
-        "swap across {} {order_type:?} orders consumed {} CU ({} CU/order)",
+        "swap across {} {order_type:?} orders: transaction {} CU ({} transaction CU/order)",
         NUM_REVERSE_ORDERS,
-        units_consumed,
-        units_consumed / u64::from(NUM_REVERSE_ORDERS),
+        transaction_units,
+        transaction_units / u64::from(NUM_REVERSE_ORDERS),
     );
 
     assert!(
-        units_consumed < u64::from(cu_ceiling),
+        transaction_units < u64::from(cu_ceiling),
         "crossing {} {order_type:?} orders consumed {} CU, over the {} CU ceiling",
         NUM_REVERSE_ORDERS,
-        units_consumed,
+        transaction_units,
         cu_ceiling,
     );
 
@@ -4710,6 +4733,88 @@ async fn check_reverse_sweep_cu(
         .iter::<RestingOrder>()
         .all(|(_, order)| order.get_order_type() == order_type));
 
+    Ok(())
+}
+
+/// Cross the same reverse book through BatchUpdate rather than Swap. Both
+/// instructions enter the same matching loop, but this guards the BatchUpdate
+/// integration and keeps its CU claim independently measurable.
+async fn check_reverse_batch_update_cu(
+    order_type: OrderType,
+    spread: u32,
+    cu_ceiling: u32,
+) -> anyhow::Result<()> {
+    use hypertree::HyperTreeValueIteratorTrait;
+    use solana_compute_budget_interface::ComputeBudgetInstruction;
+
+    let mut test_fixture = setup_reverse_sweep(order_type, spread).await?;
+    let payer = test_fixture.payer();
+    let payer_keypair = test_fixture.payer_keypair();
+    let batch_update_ix = batch_update_instruction(
+        &test_fixture.market_fixture.key,
+        &payer,
+        None,
+        vec![],
+        vec![PlaceOrderParams::new(
+            u64::from(NUM_REVERSE_ORDERS) * SOL_UNIT_SIZE,
+            NUM_REVERSE_ORDERS,
+            0,
+            true,
+            OrderType::Limit,
+            NO_EXPIRATION_LAST_VALID_SLOT,
+        )],
+        None,
+        None,
+        None,
+        None,
+    );
+    let measure_limit_ix = ComputeBudgetInstruction::set_compute_unit_limit(1_400_000);
+    let transaction_units = simulate_cu(
+        &test_fixture,
+        &[measure_limit_ix, batch_update_ix.clone()],
+        &payer,
+        &[&payer_keypair],
+    )
+    .await;
+    println!(
+        "batch update across {} {order_type:?} orders: transaction {} CU ({} transaction CU/order)",
+        NUM_REVERSE_ORDERS,
+        transaction_units,
+        transaction_units / u64::from(NUM_REVERSE_ORDERS),
+    );
+    assert!(
+        transaction_units < u64::from(cu_ceiling),
+        "batch update crossing {} {order_type:?} orders consumed {} CU, over the {} CU ceiling",
+        NUM_REVERSE_ORDERS,
+        transaction_units,
+        cu_ceiling,
+    );
+
+    let limit_ix = ComputeBudgetInstruction::set_compute_unit_limit(cu_ceiling);
+    send_tx_with_retry(
+        Rc::clone(&test_fixture.context),
+        &[limit_ix, batch_update_ix],
+        Some(&payer),
+        &[&payer_keypair],
+    )
+    .await?;
+
+    test_fixture.market_fixture.reload().await;
+    let asks_left = test_fixture
+        .market_fixture
+        .market
+        .get_asks()
+        .iter::<RestingOrder>()
+        .count();
+    assert_eq!(asks_left, 0, "taker should have consumed every reverse ask");
+    let bids = test_fixture.market_fixture.market.get_bids();
+    assert_eq!(
+        bids.iter::<RestingOrder>().count(),
+        NUM_REVERSE_ORDERS as usize
+    );
+    assert!(bids
+        .iter::<RestingOrder>()
+        .all(|(_, order)| order.get_order_type() == order_type));
     Ok(())
 }
 

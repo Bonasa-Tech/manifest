@@ -5,10 +5,12 @@ use hypertree::trace;
 use pinocchio::error::ProgramError;
 use shank::ShankAccount;
 use static_assertions::const_assert;
+#[cfg(feature = "certora")]
+use std::ops::Div;
 use std::{
     cmp::Ordering,
     fmt::Display,
-    ops::{Add, AddAssign, Div, Sub, SubAssign},
+    ops::{Add, AddAssign, Sub, SubAssign},
     u128, u32, u64,
 };
 
@@ -251,7 +253,7 @@ pub(crate) const fn u64_slice_to_u128(a: [u64; 2]) -> u128 {
     ((a[1] as u128) << 64) | (a[0] as u128)
 }
 
-#[cfg(not(feature = "certora"))]
+#[cfg(all(not(feature = "certora"), test))]
 const ATOM_LIMIT: u128 = u64::MAX as u128;
 const D18: u128 = 10u128.pow(18);
 /// Exact `x / 10^18`. The common u64 quotient uses normalized long division
@@ -296,13 +298,129 @@ fn div_ceil_d18(x: u128) -> u128 {
     }
 }
 
-/// Divide in base 2^32 using two quotient digits. Normalizing 10^18 by four
-/// bits makes its high digit at least 2^31, so each quotient estimate needs
-/// at most two corrections. All products fit u64; the wrapping operations
-/// discard the high base-2^32 digits that cancel in the subtraction.
+/// Count leading zeros of a nonzero `u64` with 6 branch steps instead of
+/// LLVM's ~35-instruction bit-smear + popcnt lowering on sBPF v3.
 #[cfg(not(feature = "certora"))]
 #[inline(always)]
-fn div_rem_d18(x: u128) -> (u128, u64) {
+fn leading_zeros_nonzero(mut x: u64) -> u32 {
+    debug_assert_ne!(x, 0);
+    let mut n = 0u32;
+    if (x >> 32) == 0 {
+        n = n.wrapping_add(32);
+        x <<= 32;
+    }
+    if (x >> 48) == 0 {
+        n = n.wrapping_add(16);
+        x <<= 16;
+    }
+    if (x >> 56) == 0 {
+        n = n.wrapping_add(8);
+        x <<= 8;
+    }
+    if (x >> 60) == 0 {
+        n = n.wrapping_add(4);
+        x <<= 4;
+    }
+    if (x >> 62) == 0 {
+        n = n.wrapping_add(2);
+        x <<= 2;
+    }
+    if (x >> 63) == 0 {
+        n = n.wrapping_add(1);
+    }
+    n
+}
+
+/// Divide a 128-bit value `(u_hi << 64) | u_lo` by a normalized 64-bit
+/// divisor `v >= 2^63`, requiring `u_hi < v`. Uses two base-2^32 Knuth digits
+/// with native 64-bit operations.
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+fn div_rem_2by1_normalized(u_hi: u64, u_lo: u64, v: u64) -> (u64, u64) {
+    const BASE: u64 = 1 << 32;
+    const MASK: u64 = BASE - 1;
+    let v_hi = v >> 32;
+    let v_lo = v & MASK;
+
+    #[inline(always)]
+    fn digit(top: u64, next: u64, v_hi: u64, v_lo: u64) -> u64 {
+        // v_hi >= 2^31 and top < v, so q <= 2^32 + 1 and q * v_hi <= top.
+        let mut q = top / v_hi;
+        let mut r = top.wrapping_sub(q.wrapping_mul(v_hi));
+        if q >= BASE {
+            let diff = q.wrapping_sub(BASE - 1);
+            q = BASE - 1;
+            r = r.wrapping_add(diff.wrapping_mul(v_hi));
+        }
+        // q <= 2^32 - 1 and v_lo <= 2^32 - 1, so q * v_lo fits u64.
+        // The loop runs at most twice because v_hi >= 2^31.
+        while r < BASE && q.wrapping_mul(v_lo) > ((r << 32) | next) {
+            q = q.wrapping_sub(1);
+            r = r.wrapping_add(v_hi);
+        }
+        q
+    }
+
+    let next = u_lo >> 32;
+    let last = u_lo & MASK;
+    let q1 = digit(u_hi, next, v_hi, v_lo);
+    let mid = (u_hi << 32)
+        .wrapping_add(next)
+        .wrapping_sub(q1.wrapping_mul(v));
+    let q0 = digit(mid, last, v_hi, v_lo);
+    let rem = (mid << 32)
+        .wrapping_add(last)
+        .wrapping_sub(q0.wrapping_mul(v));
+    ((q1 << 32) | q0, rem)
+}
+
+/// Checked 64x64 product without widening to `u128` (which emits a `__multi3`
+/// call on sBPF v3).
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    let a1 = a >> 32;
+    let b1 = b >> 32;
+    if (a1 | b1) == 0 {
+        return Some(a.wrapping_mul(b));
+    }
+    if a1 != 0 && b1 != 0 {
+        return None;
+    }
+    let a0 = a & u32::MAX as u64;
+    let b0 = b & u32::MAX as u64;
+    let cross = a1.wrapping_mul(b0).wrapping_add(a0.wrapping_mul(b1));
+    if cross > u32::MAX as u64 {
+        return None;
+    }
+    a0.wrapping_mul(b0).checked_add(cross << 32)
+}
+
+/// Exact 64x64 -> 128 product as `[low, high]` using 32-bit limbs.
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+fn mul_u64_wide(a: u64, b: u64) -> [u64; 2] {
+    let a0 = a & u32::MAX as u64;
+    let a1 = a >> 32;
+    let b0 = b & u32::MAX as u64;
+    let b1 = b >> 32;
+    let p00 = a0.wrapping_mul(b0);
+    let middle = a1.wrapping_mul(b0).wrapping_add(p00 >> 32);
+    let carry = (middle & u32::MAX as u64).wrapping_add(a0.wrapping_mul(b1));
+    let low = (carry << 32) | (p00 & u32::MAX as u64);
+    let high = a1
+        .wrapping_mul(b1)
+        .wrapping_add(middle >> 32)
+        .wrapping_add(carry >> 32);
+    [low, high]
+}
+
+/// Divide `[low, high]` by `10^18` when `high < 10^18` (so the quotient fits
+/// in `u64`). Avoids emitting a dead `__udivti3` fallback in callers that
+/// already enforce the `high < 10^18` bound.
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+fn div_rem_d18_u64_quotient(low: u64, high: u64) -> (u64, u64) {
     const DIVISOR: u64 = D18 as u64;
     const NORMALIZED: u64 = DIVISOR << 4;
     const HIGH: u64 = NORMALIZED >> 32;
@@ -310,14 +428,16 @@ fn div_rem_d18(x: u128) -> (u128, u64) {
     const BASE: u64 = 1 << 32;
     const MASK: u64 = BASE - 1;
 
+    debug_assert!(high < DIVISOR);
+
     #[inline(always)]
     fn digit(top: u64, next: u64) -> u64 {
         let mut quotient = top / HIGH;
-        let mut remainder = top - quotient * HIGH;
+        let mut remainder = top.wrapping_sub(quotient.wrapping_mul(HIGH));
         // LOW < HIGH, so quotient * LOW <= top and cannot overflow.
-        while quotient >= BASE || quotient * LOW > ((remainder << 32) | next) {
-            quotient -= 1;
-            remainder += HIGH;
+        while quotient >= BASE || quotient.wrapping_mul(LOW) > ((remainder << 32) | next) {
+            quotient = quotient.wrapping_sub(1);
+            remainder = remainder.wrapping_add(HIGH);
             if remainder >= BASE {
                 break;
             }
@@ -325,15 +445,9 @@ fn div_rem_d18(x: u128) -> (u128, u64) {
         quotient
     }
 
-    let high = (x >> 64) as u64;
-    let low = x as u64;
     if high == 0 {
-        return ((low / DIVISOR) as u128, low % DIVISOR);
-    }
-    // The fast path has a u64 quotient. Larger results are rejected by the
-    // caller's atom limit, but retain exact full-width semantics here.
-    if high >= DIVISOR {
-        return (x / D18, (x % D18) as u64);
+        let q = low / DIVISOR;
+        return (q, low.wrapping_sub(q.wrapping_mul(DIVISOR)));
     }
     let top = (high << 4) | (low >> 60);
     let bottom = low << 4;
@@ -348,29 +462,144 @@ fn div_rem_d18(x: u128) -> (u128, u64) {
         .wrapping_add(last)
         .wrapping_sub(q0.wrapping_mul(NORMALIZED))
         >> 4;
-    (((q1 << 32) | q0) as u128, remainder)
+    ((q1 << 32) | q0, remainder)
 }
 
-/// Checked 128-by-64 product using 32-bit limbs for the high half. sBPF v3
+/// Divide in base 2^32 using two quotient digits. Normalizing 10^18 by four
+/// bits makes its high digit at least 2^31, so each quotient estimate needs
+/// at most two corrections. All products fit u64; the wrapping operations
+/// discard the high base-2^32 digits that cancel in the subtraction.
+#[cfg(all(not(feature = "certora"), test))]
+#[inline(always)]
+fn div_rem_d18(x: u128) -> (u128, u64) {
+    const DIVISOR: u64 = D18 as u64;
+    let high = (x >> 64) as u64;
+    let low = x as u64;
+    // The fast path has a u64 quotient. Larger results are rejected by the
+    // caller's atom limit, but retain exact full-width semantics here.
+    if high >= DIVISOR {
+        return (x / D18, (x % D18) as u64);
+    }
+    let (q, rem) = div_rem_d18_u64_quotient(low, high);
+    (q as u128, rem)
+}
+
+/// Checked 128-by-64 product as `[low, high]` using 32-bit limbs. sBPF v3
 /// has native 64-bit low multiplication but no high multiplication opcode.
 #[cfg(not(feature = "certora"))]
 #[inline(always)]
-fn checked_price_product(price: [u64; 2], amount: u64) -> Option<u128> {
-    let a0 = price[0] & u32::MAX as u64;
-    let a1 = price[0] >> 32;
-    let b0 = amount & u32::MAX as u64;
-    let b1 = amount >> 32;
-    let p00 = a0 * b0;
-    // Each limb is at most 2^32-1, so these sums fit u64.
-    let middle = a1 * b0 + (p00 >> 32);
-    let carry = (middle & u32::MAX as u64) + a0 * b1;
-    let high = a1 * b1 + (middle >> 32) + (carry >> 32);
+fn checked_price_product_words(price: [u64; 2], amount: u64) -> Option<[u64; 2]> {
+    let [low, high] = mul_u64_wide(price[0], amount);
     let high = if price[1] == 0 {
         high
     } else {
-        high.checked_add(price[1].checked_mul(amount)?)?
+        high.checked_add(checked_mul_u64(price[1], amount)?)?
     };
-    Some(((high as u128) << 64) | price[0].wrapping_mul(amount) as u128)
+    Some([low, high])
+}
+
+#[cfg(all(not(feature = "certora"), test))]
+#[inline(always)]
+fn checked_price_product(price: [u64; 2], amount: u64) -> Option<u128> {
+    checked_price_product_words(price, amount).map(u64_slice_to_u128)
+}
+
+/// Try to divide `price = [p_lo, p_hi]` by `10^9` exactly when `p_hi < 10^9`.
+/// A 1-cycle bitmask `(p_lo & 0x1ff) == 0` (divisibility by `2^9 = 512`)
+/// filters out 511/512 non-decimal prices before doing any division.
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+fn try_div_price_by_1e9(price: [u64; 2]) -> Option<u64> {
+    const D9: u64 = 1_000_000_000;
+    let [p_lo, p_hi] = price;
+    if (p_lo & 0x1ff) != 0 || p_hi >= D9 {
+        return None;
+    }
+    if p_hi == 0 {
+        let q = p_lo / D9;
+        return (p_lo.wrapping_sub(q.wrapping_mul(D9)) == 0).then_some(q);
+    }
+    let mid = (p_hi << 32) | (p_lo >> 32);
+    let q1 = mid / D9;
+    let r1 = mid.wrapping_sub(q1.wrapping_mul(D9));
+    let bot = (r1 << 32) | (p_lo & u32::MAX as u64);
+    let q0 = bot / D9;
+    if bot.wrapping_sub(q0.wrapping_mul(D9)) == 0 {
+        Some((q1 << 32) | q0)
+    } else {
+        None
+    }
+}
+
+/// Exact `(quote_atoms * 10^18) / price` with remainder, returning `None` if
+/// the quotient exceeds `u64::MAX`. Requires `price != [0, 0]`.
+#[cfg(not(feature = "certora"))]
+fn div_rem_quote_d18(quote_atoms: u64, price: [u64; 2]) -> Option<(u64, [u64; 2])> {
+    if quote_atoms == 0 {
+        return Some((0, [0, 0]));
+    }
+    let [p_lo, p_hi] = price;
+    if p_hi == 0 {
+        let [d_lo, d_hi] = mul_u64_wide(quote_atoms, D18 as u64);
+        if d_hi >= p_lo {
+            return None;
+        }
+        if d_hi == 0 {
+            let q = d_lo / p_lo;
+            return Some((q, [d_lo.wrapping_sub(q.wrapping_mul(p_lo)), 0]));
+        }
+        if p_lo <= u32::MAX as u64 {
+            let mid = (d_hi << 32) | (d_lo >> 32);
+            let q1 = mid / p_lo;
+            let r1 = mid.wrapping_sub(q1.wrapping_mul(p_lo));
+            let bot = (r1 << 32) | (d_lo & u32::MAX as u64);
+            let q0 = bot / p_lo;
+            let r0 = bot.wrapping_sub(q0.wrapping_mul(p_lo));
+            return Some((((q1 << 32) | q0), [r0, 0]));
+        }
+        let shift = leading_zeros_nonzero(p_lo);
+        let v = p_lo << shift;
+        let u_hi = if shift == 0 {
+            d_hi
+        } else {
+            (d_hi << shift) | (d_lo >> (64 - shift))
+        };
+        let u_lo = d_lo << shift;
+        let (q, rem) = div_rem_2by1_normalized(u_hi, u_lo, v);
+        return Some((q, [rem >> shift, 0]));
+    }
+
+    // p_hi != 0: price >= 2^64 and dividend < 2^124, so quotient < 2^60 fits u64.
+    let [d_lo, d_hi] = mul_u64_wide(quote_atoms, D18 as u64);
+    if d_hi < p_hi || (d_hi == p_hi && d_lo < p_lo) {
+        return Some((0, [d_lo, d_hi]));
+    }
+    let shift = leading_zeros_nonzero(p_hi);
+    let v_hi = if shift == 0 {
+        p_hi
+    } else {
+        (p_hi << shift) | (p_lo >> (64 - shift))
+    };
+    let (u2, u1) = if shift == 0 {
+        (0, d_hi)
+    } else {
+        (
+            d_hi >> (64 - shift),
+            (d_hi << shift) | (d_lo >> (64 - shift)),
+        )
+    };
+    let (mut q, _) = div_rem_2by1_normalized(u2, u1, v_hi);
+    // Because v_hi >= 2^63, q is at most true_q + 1. Correct downward if q * price > dividend.
+    loop {
+        if let Some([prod_lo, prod_hi]) = checked_price_product_words(price, q) {
+            if prod_hi < d_hi || (prod_hi == d_hi && prod_lo <= d_lo) {
+                let (rem_lo, borrow) = d_lo.overflowing_sub(prod_lo);
+                let rem_hi = d_hi.wrapping_sub(prod_hi).wrapping_sub(u64::from(borrow));
+                return Some((q, [rem_lo, rem_hi]));
+            }
+        }
+        q = q.wrapping_sub(1);
+    }
 }
 
 #[cfg(test)]
@@ -769,6 +998,124 @@ mod div_d18_test {
             assert_eq!(ceil == floor, x == floor * D18);
         }
     }
+
+    #[cfg(not(feature = "certora"))]
+    #[test]
+    fn checked_base_for_quote_and_debit_matches_reference() {
+        let prices: [u128; 24] = [
+            0,
+            1,
+            2,
+            3,
+            u32::MAX as u128,
+            u32::MAX as u128 + 1,
+            1_000_000_000,
+            1_000_000_000_000,
+            150_000_000_000_000_000,
+            D18 - 1,
+            D18,
+            D18 + 1,
+            2_998_500_000_000_000_000,
+            18 * D18,
+            u64::MAX as u128,
+            (1u128 << 64),
+            (1u128 << 64) + 1,
+            19 * D18,
+            32 * D18,
+            32 * D18 - 1,
+            32 * D18 + 1,
+            100_000 * D18,
+            (1u128 << 100) + 7,
+            u128::MAX,
+        ];
+        let quotes: [u64; 14] = [
+            0,
+            1,
+            2,
+            999,
+            1_000_000,
+            1_000_000_000,
+            3_000_000_000,
+            18_446_744_073,
+            32_000_000_000,
+            u64::MAX / 1_000_000_000,
+            u64::MAX / 1_000_000,
+            u64::MAX / 3,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+
+        let verify_pair = |raw_price: u128, q: u64| {
+            let price = QuoteAtomsPerBaseAtom {
+                inner: u128_to_u64_slice(raw_price),
+            };
+            let quote = QuoteAtoms::new(q);
+            if raw_price == 0 {
+                assert_eq!(
+                    price.checked_base_for_quote(quote, false).unwrap(),
+                    BaseAtoms::ZERO
+                );
+                assert_eq!(
+                    price.checked_base_for_quote(quote, true).unwrap(),
+                    BaseAtoms::ZERO
+                );
+                assert_eq!(
+                    price.checked_base_for_quote_and_debit(quote).unwrap(),
+                    (BaseAtoms::ZERO, QuoteAtoms::ZERO)
+                );
+                return;
+            }
+            let dividend = D18 * (q as u128);
+            let exp_floor = dividend / raw_price;
+            let exp_ceil = dividend.div_ceil(raw_price);
+            for (round_up, exp) in [(false, exp_floor), (true, exp_ceil)] {
+                let actual = price.checked_base_for_quote(quote, round_up).ok();
+                let expected = (exp <= ATOM_LIMIT).then(|| BaseAtoms::new(exp as u64));
+                assert_eq!(
+                    actual, expected,
+                    "base_for_quote price={raw_price} q={q} round_up={round_up}"
+                );
+            }
+            let actual_pair = price.checked_base_for_quote_and_debit(quote).ok();
+            if exp_floor <= ATOM_LIMIT {
+                let expected_base = BaseAtoms::new(exp_floor as u64);
+                let expected_debit = expected_base.checked_mul(price, true).unwrap();
+                assert_eq!(
+                    actual_pair,
+                    Some((expected_base, expected_debit)),
+                    "base_for_quote_and_debit price={raw_price} q={q}"
+                );
+            } else {
+                assert_eq!(
+                    actual_pair, None,
+                    "base_for_quote_and_debit overflow price={raw_price} q={q}"
+                );
+            }
+        };
+
+        for raw_price in prices {
+            for q in quotes {
+                verify_pair(raw_price, q);
+            }
+        }
+
+        // Also test Knuth normalization boundaries and random prices across all bit widths.
+        let mut rng = XorShift(0x243f6a8885a308d313198a2e03707344);
+        for i in 0..200_000u32 {
+            let r = rng.next();
+            let raw_price: u128 = match i % 6 {
+                0 => (r as u64 as u128).max(1),
+                1 => ((r as u32 as u128) * 1_000_000_000_000).max(1),
+                2 => ((r as u64 as u128) * 1_000_000_000).max(1),
+                3 => r >> (i % 127),
+                // Exercise Knuth top-digit clamping (v_hi near 2^31).
+                4 => ((0x8000_0000_u128 << 32) | (r & 0xffff_ffff)) << (i % 64),
+                _ => r.max(1),
+            };
+            let q: u64 = (rng.next() as u64) >> (i % 64);
+            verify_pair(raw_price, q);
+        }
+    }
 }
 const D18F: f64 = D18 as f64;
 
@@ -871,25 +1218,55 @@ impl QuoteAtomsPerBaseAtom {
         denominator: u32,
         round_up: bool,
     ) -> Result<Self, PriceConversionError> {
-        // Stored as u128 * 10^-26
-        let inner: u128 = u64_slice_to_u128(self.inner);
-        // multiply then divide
-        let Some(product) = inner.checked_mul(numerator as u128) else {
-            return Err(PriceConversionError(0x4));
+        if numerator == denominator && denominator != 0 {
+            return Ok(self);
+        }
+        // Multiply by u32 using 32-bit limbs so LLVM does not emit __multi3
+        // calls for checked u128 multiplication on sBPF v3.
+        let n = u64::from(numerator);
+        let p0 = (self.inner[0] & u32::MAX as u64).wrapping_mul(n);
+        let p1 = (self.inner[0] >> 32).wrapping_mul(n).wrapping_add(p0 >> 32);
+        let low = (p1 << 32) | (p0 & u32::MAX as u64);
+        let high = if self.inner[1] == 0 {
+            p1 >> 32
+        } else {
+            let p2 = (self.inner[1] & u32::MAX as u64)
+                .wrapping_mul(n)
+                .wrapping_add(p1 >> 32);
+            let p3 = (self.inner[1] >> 32).wrapping_mul(n).wrapping_add(p2 >> 32);
+            if p3 > u32::MAX as u64 {
+                return Err(PriceConversionError(0x4));
+            }
+            (p3 << 32) | (p2 & u32::MAX as u64)
         };
         // Divide the high word first, then carry its remainder through two
         // 32-bit limbs. A u32 divisor keeps each partial dividend within u64.
         let divisor = u64::from(denominator);
-        let [low, high] = u128_to_u64_slice(product);
-        let high_quotient = high / divisor;
-        let middle = ((high % divisor) << 32) | (low >> 32);
+        if high == 0 {
+            let q = low / divisor;
+            let round = u64::from(round_up && low.wrapping_sub(q.wrapping_mul(divisor)) != 0);
+            // If remainder != 0 then divisor >= 2 and q <= u64::MAX / 2.
+            return Ok(QuoteAtomsPerBaseAtom {
+                inner: [q.wrapping_add(round), 0],
+            });
+        }
+        let (high_quotient, high_rem) = if high < divisor {
+            (0, high)
+        } else {
+            let hq = high / divisor;
+            (hq, high.wrapping_sub(hq.wrapping_mul(divisor)))
+        };
+        let middle = (high_rem << 32) | (low >> 32);
         let middle_quotient = middle / divisor;
-        let bottom = ((middle % divisor) << 32) | (low & u64::from(u32::MAX));
-        let low_quotient = (middle_quotient << 32) | (bottom / divisor);
-        let round = u64::from(round_up && bottom % divisor != 0);
+        let middle_rem = middle.wrapping_sub(middle_quotient.wrapping_mul(divisor));
+        let bottom = (middle_rem << 32) | (low & u64::from(u32::MAX));
+        let bottom_quotient = bottom / divisor;
+        let low_quotient = (middle_quotient << 32) | bottom_quotient;
+        let round =
+            u64::from(round_up && bottom.wrapping_sub(bottom_quotient.wrapping_mul(divisor)) != 0);
         let (low_quotient, carry) = low_quotient.overflowing_add(round);
         Ok(QuoteAtomsPerBaseAtom {
-            inner: [low_quotient, high_quotient + u64::from(carry)],
+            inner: [low_quotient, high_quotient.wrapping_add(u64::from(carry))],
         })
     }
 
@@ -908,6 +1285,84 @@ impl QuoteAtomsPerBaseAtom {
         Ok(Self::from_mantissa_and_exponent_(mantissa, exponent))
     }
 
+    /// Floor base atoms for `quote_atoms`, together with exact quote debit
+    /// `ceil(base_atoms * self / D18) == quote_atoms - floor(rem / D18)`.
+    /// Reverse bid placement gets both the base size and exact quote debit in
+    /// one division without multiplying back.
+    #[inline(always)]
+    pub fn checked_base_for_quote_and_debit(
+        self,
+        quote_atoms: QuoteAtoms,
+    ) -> Result<(BaseAtoms, QuoteAtoms), ProgramError> {
+        if self == Self::ZERO || quote_atoms.inner == 0 {
+            return Ok((BaseAtoms::ZERO, QuoteAtoms::ZERO));
+        }
+        // Decimal-grid fast paths: cancel 10^12, 10^10, or 10^9 (for both
+        // single-word and multi-word prices with p_hi < 10^9) so both the
+        // quotient and leftover quote (`rem / D18`) reduce to single 64-bit
+        // divisions. A 1-cycle `(p_lo & 0x1ff) == 0` mask rejects 511/512
+        // arbitrary non-decimal prices immediately.
+        let q_in = quote_atoms.inner;
+        if let Some(reduced_9) = try_div_price_by_1e9(self.inner) {
+            const D9: u64 = 1_000_000_000;
+            const D8: u64 = 100_000_000;
+            const D6: u64 = 1_000_000;
+            if (reduced_9 & 7) == 0 && q_in <= u64::MAX / D6 {
+                let reduced_12 = reduced_9 / 1_000;
+                if reduced_9.wrapping_sub(reduced_12.wrapping_mul(1_000)) == 0 {
+                    let dividend = q_in.wrapping_mul(D6);
+                    let base_atoms = dividend / reduced_12;
+                    let r_small = dividend.wrapping_sub(base_atoms.wrapping_mul(reduced_12));
+                    let leftover_quote = if r_small < D6 { 0 } else { r_small / D6 };
+                    return Ok((
+                        BaseAtoms::new(base_atoms),
+                        QuoteAtoms::new(q_in.wrapping_sub(leftover_quote)),
+                    ));
+                }
+            }
+            if (reduced_9 & 1) == 0 && q_in <= u64::MAX / D8 {
+                let reduced_10 = reduced_9 / 10;
+                if reduced_9.wrapping_sub(reduced_10.wrapping_mul(10)) == 0 {
+                    let dividend = q_in.wrapping_mul(D8);
+                    let base_atoms = dividend / reduced_10;
+                    let r_small = dividend.wrapping_sub(base_atoms.wrapping_mul(reduced_10));
+                    let leftover_quote = if r_small < D8 { 0 } else { r_small / D8 };
+                    return Ok((
+                        BaseAtoms::new(base_atoms),
+                        QuoteAtoms::new(q_in.wrapping_sub(leftover_quote)),
+                    ));
+                }
+            }
+            if q_in <= u64::MAX / D9 {
+                let dividend = q_in.wrapping_mul(D9);
+                let base_atoms = dividend / reduced_9;
+                let r_small = dividend.wrapping_sub(base_atoms.wrapping_mul(reduced_9));
+                let leftover_quote = if r_small < D9 { 0 } else { r_small / D9 };
+                return Ok((
+                    BaseAtoms::new(base_atoms),
+                    QuoteAtoms::new(q_in.wrapping_sub(leftover_quote)),
+                ));
+            }
+        }
+        let Some((base_atoms, [rem_lo, rem_hi])) = div_rem_quote_d18(q_in, self.inner) else {
+            return Err(PriceConversionError(0x5).into());
+        };
+        let leftover_quote = if rem_hi == 0 {
+            if rem_lo < D18 as u64 {
+                0
+            } else {
+                rem_lo / (D18 as u64)
+            }
+        } else {
+            // rem <= q_in * D18 < D18 * 2^64, so rem_hi < D18 always.
+            div_rem_d18_u64_quotient(rem_lo, rem_hi).0
+        };
+        Ok((
+            BaseAtoms::new(base_atoms),
+            QuoteAtoms::new(q_in.wrapping_sub(leftover_quote)),
+        ))
+    }
+
     #[inline(always)]
     pub fn checked_base_for_quote(
         self,
@@ -919,19 +1374,84 @@ impl QuoteAtomsPerBaseAtom {
         if self == Self::ZERO {
             return Ok(BaseAtoms::ZERO);
         }
-        // this doesn't need a check, will never overflow: u64::MAX * D18 < u128::MAX
-        let dividend: u128 = D18.wrapping_mul(quote_atoms.inner as u128);
-        let inner: u128 = u64_slice_to_u128(self.inner);
-        let base_atoms: u128 = if round_up {
-            dividend.div_ceil(inner)
-        } else {
-            dividend.div(inner)
+        let Some((base_atoms, [rem_lo, rem_hi])) = div_rem_quote_d18(quote_atoms.inner, self.inner)
+        else {
+            return Err(PriceConversionError(0x5).into());
         };
-        if base_atoms <= ATOM_LIMIT {
-            Ok(BaseAtoms::new(base_atoms as u64))
+        if round_up && (rem_lo | rem_hi) != 0 {
+            base_atoms
+                .checked_add(1)
+                .map(BaseAtoms::new)
+                .ok_or_else(|| PriceConversionError(0x5).into())
         } else {
-            Err(PriceConversionError(0x5).into())
+            Ok(BaseAtoms::new(base_atoms))
         }
+    }
+
+    #[inline(always)]
+    pub fn checked_quote_for_base_floor_and_rem(
+        self,
+        base_atoms: BaseAtoms,
+    ) -> Result<(u64, bool), ProgramError> {
+        // Prices on decimal grids often contain these exact factors.
+        // Cancel one before multiplying so ordinary order sizes fit u64.
+        // A successful reduced product also proves the original product
+        // fits u128: u64::MAX * 10^12 < u128::MAX. Otherwise use the full
+        // checked path, preserving precision, overflow and rounding.
+        if self.inner[1] == 0 {
+            let (reduced_price, divisor, safe_base_limit) =
+                if (self.inner[0] & 0xfff) == 0 && self.inner[0] % 1_000_000_000_000 == 0 {
+                    (
+                        self.inner[0] / 1_000_000_000_000,
+                        1_000_000,
+                        1_000_000_000_000,
+                    )
+                } else if (self.inner[0] & 0x1ff) == 0 && self.inner[0] % 1_000_000_000 == 0 {
+                    (self.inner[0] / 1_000_000_000, 1_000_000_000, 1_000_000_000)
+                } else {
+                    (0, 0, 0)
+                };
+            if divisor != 0 {
+                // reduced_price <= u64::MAX / safe_base_limit. If the
+                // amount is at most that cancelled decimal factor, its
+                // reduced product fits u64 without a wide overflow check.
+                let product = if base_atoms.inner <= safe_base_limit {
+                    Some(reduced_price.wrapping_mul(base_atoms.inner))
+                } else {
+                    checked_mul_u64(reduced_price, base_atoms.inner)
+                };
+                if let Some(product) = product {
+                    let q = product / divisor;
+                    return Ok((q, product.wrapping_sub(q.wrapping_mul(divisor)) != 0));
+                }
+            }
+        } else if let Some(reduced_9) = try_div_price_by_1e9(self.inner) {
+            const D9: u64 = 1_000_000_000;
+            const D6: u64 = 1_000_000;
+            if (reduced_9 & 7) == 0 {
+                let reduced_12 = reduced_9 / 1_000;
+                if reduced_9.wrapping_sub(reduced_12.wrapping_mul(1_000)) == 0 {
+                    if let Some(product) = checked_mul_u64(reduced_12, base_atoms.inner) {
+                        let q = product / D6;
+                        return Ok((q, product.wrapping_sub(q.wrapping_mul(D6)) != 0));
+                    }
+                }
+            }
+            if let Some(product) = checked_mul_u64(reduced_9, base_atoms.inner) {
+                let q = product / D9;
+                return Ok((q, product.wrapping_sub(q.wrapping_mul(D9)) != 0));
+            }
+        }
+        let [prod_lo, prod_hi] = checked_price_product_words(self.inner, base_atoms.inner)
+            .ok_or(PriceConversionError(0x8))?;
+        // A high word at least 10^18 makes the floor quotient at least
+        // 2^64. Reject it before division; every remaining quotient fits
+        // u64 and only ceiling's final carry can overflow the atom limit.
+        if prod_hi >= D18 as u64 {
+            return Err(PriceConversionError(0x9).into());
+        }
+        let (quotient, remainder) = div_rem_d18_u64_quotient(prod_lo, prod_hi);
+        Ok((quotient, remainder != 0))
     }
 
     #[inline(always)]
@@ -940,76 +1460,10 @@ impl QuoteAtomsPerBaseAtom {
         base_atoms: BaseAtoms,
         round_up: bool,
     ) -> Result<u64, ProgramError> {
-        #[cfg(not(feature = "certora"))]
-        {
-            // Prices on decimal grids often contain these exact factors.
-            // Cancel one before multiplying so ordinary order sizes fit u64.
-            // A successful reduced product also proves the original product
-            // fits u128: u64::MAX * 10^12 < u128::MAX. Otherwise use the full
-            // checked path, preserving precision, overflow and rounding.
-            if self.inner[1] == 0 {
-                let (reduced_price, divisor, safe_base_limit) =
-                    if self.inner[0] % 1_000_000_000_000 == 0 {
-                        (
-                            self.inner[0] / 1_000_000_000_000,
-                            1_000_000,
-                            1_000_000_000_000,
-                        )
-                    } else if self.inner[0] % 1_000_000_000 == 0 {
-                        (self.inner[0] / 1_000_000_000, 1_000_000_000, 1_000_000_000)
-                    } else {
-                        (0, 0, 0)
-                    };
-                if divisor != 0 {
-                    // reduced_price <= u64::MAX / safe_base_limit. If the
-                    // amount is at most that cancelled decimal factor, its
-                    // reduced product fits u64 without a wide overflow check.
-                    let product = if base_atoms.inner <= safe_base_limit {
-                        Some(reduced_price.wrapping_mul(base_atoms.inner))
-                    } else {
-                        reduced_price.checked_mul(base_atoms.inner)
-                    };
-                    if let Some(product) = product {
-                        return Ok(
-                            product / divisor + u64::from(round_up && product % divisor != 0)
-                        );
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "certora")]
-        let product: u128 = u64_slice_to_u128(self.inner)
-            .checked_mul(base_atoms.inner as u128)
-            .ok_or(PriceConversionError(0x8))?;
-        #[cfg(not(feature = "certora"))]
-        let product: u128 =
-            checked_price_product(self.inner, base_atoms.inner).ok_or(PriceConversionError(0x8))?;
-        #[cfg(not(feature = "certora"))]
-        {
-            // A high word at least 10^18 makes the floor quotient at least
-            // 2^64. Reject it before division; every remaining quotient fits
-            // u64 and only ceiling's final carry can overflow the atom limit.
-            if product >> 64 >= D18 {
-                return Err(PriceConversionError(0x9).into());
-            }
-            let (quotient, remainder) = div_rem_d18(product);
-            return (quotient as u64)
-                .checked_add(u64::from(round_up && remainder != 0))
-                .ok_or_else(|| PriceConversionError(0x9).into());
-        }
-        #[cfg(feature = "certora")]
-        {
-            let quote_atoms: u128 = if round_up {
-                div_ceil_d18(product)
-            } else {
-                div_d18(product)
-            };
-            if quote_atoms <= ATOM_LIMIT {
-                Ok(quote_atoms as u64)
-            } else {
-                Err(PriceConversionError(0x9).into())
-            }
-        }
+        let (floor, has_rem) = self.checked_quote_for_base_floor_and_rem(base_atoms)?;
+        floor
+            .checked_add(u64::from(round_up && has_rem))
+            .ok_or_else(|| PriceConversionError(0x9).into())
     }
 
     #[inline(always)]
@@ -1225,6 +1679,31 @@ fn test_wrapping_add() {
 #[cfg(not(feature = "certora"))]
 #[test]
 fn reverse_price_rational_matches_full_width_arithmetic() {
+    let check = |raw: u128, numerator: u32, denominator: u32, round_up: bool| {
+        let price = QuoteAtomsPerBaseAtom {
+            inner: u128_to_u64_slice(raw),
+        };
+        let scaled = price
+            .checked_multiply_rational(numerator, denominator, round_up)
+            .ok()
+            .map(|price| u64_slice_to_u128(price.inner));
+        let expected = if numerator == denominator {
+            Some(raw)
+        } else {
+            raw.checked_mul(u128::from(numerator)).map(|product| {
+                if round_up {
+                    product.div_ceil(u128::from(denominator))
+                } else {
+                    product / u128::from(denominator)
+                }
+            })
+        };
+        assert_eq!(
+            scaled, expected,
+            "raw={raw} numerator={numerator} denominator={denominator} round_up={round_up}"
+        );
+    };
+
     for raw in [
         0,
         1,
@@ -1237,9 +1716,6 @@ fn reverse_price_rational_matches_full_width_arithmetic() {
         u128::MAX - 1,
         u128::MAX,
     ] {
-        let price = QuoteAtomsPerBaseAtom {
-            inner: u128_to_u64_slice(raw),
-        };
         for (numerator, denominator) in [
             (0, 1),
             (1, 1),
@@ -1250,19 +1726,41 @@ fn reverse_price_rational_matches_full_width_arithmetic() {
             (100_000_000, 99_950_000),
         ] {
             for round_up in [false, true] {
-                let scaled = price
-                    .checked_multiply_rational(numerator, denominator, round_up)
-                    .ok()
-                    .map(|price| u64_slice_to_u128(price.inner));
-                let expected = raw.checked_mul(u128::from(numerator)).map(|product| {
-                    if round_up {
-                        product.div_ceil(u128::from(denominator))
-                    } else {
-                        product / u128::from(denominator)
-                    }
-                });
-                assert_eq!(scaled, expected);
+                check(raw, numerator, denominator, round_up);
             }
+        }
+    }
+
+    // Exercise the manual 128-by-32 multiply and three-limb division across
+    // the full input widths. This is deliberately dependency-free and
+    // deterministic so a failing case is exactly reproducible.
+    let mut rng = 0x6a09e667f3bcc909bb67ae8584caa73bu128;
+    for i in 0..200_000u32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let raw = match i % 4 {
+            0 => rng,
+            1 => rng >> (i % 128),
+            2 => u128::MAX.wrapping_sub(rng as u64 as u128),
+            _ => 1u128 << (i % 128),
+        };
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let numerator = rng as u32;
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let denominator = (rng as u32).max(1);
+        for round_up in [false, true] {
+            check(raw, numerator, denominator, round_up);
+        }
+        // Explicitly cover the product-cancelling equality fast path even when
+        // raw * numerator would overflow u128.
+        if i % 1024 == 0 {
+            check(raw, denominator, denominator, false);
+            check(raw, denominator, denominator, true);
         }
     }
 }

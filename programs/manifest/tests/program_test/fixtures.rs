@@ -77,7 +77,10 @@ impl TestFixture {
     pub async fn new() -> TestFixture {
         let mut program: ProgramTest = manifest_program_test();
 
-        let second_keypair: Keypair = Keypair::new();
+        // Keep the shared secondary trader stable. Besides making its token
+        // accounts reproducible, this keeps CU measurements over the bundled
+        // mainnet snapshots comparable from run to run.
+        let second_keypair: Keypair = Keypair::new_from_array([17; 32]);
         program.add_account(
             second_keypair.pubkey(),
             solana_account::Account::new(u32::MAX as u64, 0, &solana_sdk_ids::system_program::id()),
