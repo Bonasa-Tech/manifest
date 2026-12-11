@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796569222003,
+  "lastUpdate": 1797005437121,
   "repoUrl": "https://github.com/Bonasa-Tech/manifest",
   "entries": {
     "CU Benchmark": [
@@ -16001,6 +16001,72 @@ window.BENCHMARK_DATA = {
           {
             "name": "MFX_99",
             "value": 2392,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "cyrbritt@gmail.com",
+            "name": "Britt Cyr",
+            "username": "brittcyr"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7d276de9ac62f33265e1e971b9b8635da1ee9c36",
+          "message": "Optimize quote/base arithmetic for sBPF v3 (#810)\n\n* Optimize reverse-price and quote/base arithmetic\n\nEliminate __udivti3 and __multi3 calls from the sBPF v3 price-conversion hot paths with native 64-bit limb arithmetic and decimal-grid fast paths. Add randomized full-width reference coverage, deterministic reverse-coalesce CU fixtures, consistent transaction-level CU reporting, and a BatchUpdate reverse-sweep regression benchmark.\n\nPinned sBPF v3 transaction CU, origin/main -> this commit:\n- 32 Reverse asks via Swap: 97,829 -> 73,354 (-25.0%)\n- 32 ReverseTight asks via Swap: 98,226 -> 73,665 (-25.0%)\n- 32 Reverse asks via BatchUpdate: 77,176 -> 61,835 (-19.9%)\n- reverse_coalesce: 13,782 -> 12,508 (-9.2%)\n- reverse_coalesce_usdt: 32,243 -> 26,574 (-17.6%)\n\n* Wire up combined quote/base and side-specialized reverse arithmetic in matching\n\nUse the new quantities.rs helpers in place_order_on_side (non-certora)\nand specialize reverse pricing by side while preserving byte-for-byte\nstate equivalence with place_order_:\n\n- Quote-budget full-fill check via checked_quote_for_base_floor_and_rem\n  skips division on all full-filled levels of exact-in quote swaps, and\n  uses checked_base_for_quote_and_debit on the final partial bid fill.\n- Reverse bid sizing uses checked_base_for_quote_and_debit to obtain\n  both base size and exact fresh-order quote debit in one division.\n- Defer reverse_price computation into is_maker_reverse via compile-time\n  specialized RestingOrder::reverse_price_on_side<const MAKER_IS_BID>.\n- Skip redundant bid bonus-atom math on full fills (always zero).\n- Use panic-free abs_diff <= 1 in RestingOrder::eq.\n\nPinned sBPF v3 transaction CU (origin/main -> dd77468c -> this commit):\n- 32 Reverse asks via Swap:        97,829 -> 73,354 -> 59,989 (-38.7%)\n- 32 ReverseTight asks via Swap:   98,226 -> 73,665 -> 60,059 (-38.9%)\n- 32 Reverse asks via BatchUpdate: 77,176 -> 61,835 -> 55,500 (-28.1%)\n- reverse_coalesce:                13,782 -> 12,508 -> 12,013 (-12.8%)\n- reverse_coalesce_usdt:           32,243 -> 26,574 -> 23,994 (-25.6%)",
+          "timestamp": "2026-12-11T11:06:55-05:00",
+          "tree_id": "ad4e64ccf34fa0f777e96a63de5833f11c97aaeb",
+          "url": "https://github.com/Bonasa-Tech/manifest/commit/7d276de9ac62f33265e1e971b9b8635da1ee9c36"
+        },
+        "date": 1797005434497,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "PHX_50",
+            "value": 6748,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_95",
+            "value": 8819,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_99",
+            "value": 10866,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_50",
+            "value": 1129,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_95",
+            "value": 1588,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_99",
+            "value": 2387,
             "range": "",
             "unit": "CU",
             "extra": ""
