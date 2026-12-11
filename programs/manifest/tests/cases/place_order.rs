@@ -2,6 +2,7 @@ use std::u64;
 
 use hypertree::HyperTreeValueIteratorTrait;
 use manifest::{
+    program::ManifestError,
     quantities::{QuoteAtomsPerBaseAtom, WrapperU64},
     state::{
         constants::{MARKET_BLOCK_SIZE, MARKET_FIXED_SIZE, NO_EXPIRATION_LAST_VALID_SLOT},
@@ -12,6 +13,7 @@ use manifest::{
 use solana_keypair::Keypair;
 use solana_program_test::tokio;
 use solana_signer::Signer;
+use solana_transaction::{InstructionError, TransactionError};
 
 use crate::{Side, TestFixture, Token, SOL_UNIT_SIZE, USDC_UNIT_SIZE};
 
@@ -1085,6 +1087,41 @@ async fn reverse_order_type_test() -> anyhow::Result<()> {
         true,
     )
     .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn reverse_spread_truncation_fails_transaction() -> anyhow::Result<()> {
+    let mut test_fixture: TestFixture = TestFixture::new().await;
+    test_fixture.claim_seat().await?;
+    test_fixture.deposit(Token::SOL, SOL_UNIT_SIZE).await?;
+
+    let error: TransactionError = test_fixture
+        .place_order(
+            Side::Ask,
+            SOL_UNIT_SIZE,
+            1,
+            0,
+            u16::MAX as u32 + 1,
+            OrderType::Reverse,
+        )
+        .await
+        .unwrap_err()
+        .unwrap();
+
+    assert_eq!(
+        error,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(ManifestError::Overflow as u32),
+        )
+    );
+    assert!(test_fixture
+        .market_fixture
+        .get_resting_orders()
+        .await
+        .is_empty());
 
     Ok(())
 }
