@@ -173,6 +173,24 @@ impl RestingOrder {
     pub fn set_sequence_number(&mut self, sequence_number: u64) {
         self.sequence_number = sequence_number;
     }
+
+    /// Update only the fields that change when a fully filled reverse order
+    /// slot is reused on the opposite bookside. `trader_index`, `order_type`,
+    /// `reverse_spread`, `last_valid_slot`, and `_padding` stay intact.
+    #[cfg(not(feature = "certora"))]
+    #[inline(always)]
+    pub(crate) fn update_for_reverse_reuse(
+        &mut self,
+        num_base_atoms: BaseAtoms,
+        price: QuoteAtomsPerBaseAtom,
+        sequence_number: u64,
+        is_bid: bool,
+    ) {
+        self.price = price;
+        self.num_base_atoms = num_base_atoms;
+        self.sequence_number = sequence_number;
+        self.is_bid = PodBool::from_bool(is_bid);
+    }
     #[cfg(any(test, feature = "no-clock"))]
     pub fn set_last_valid_slot(&mut self, last_valid_slot: u32) {
         self.last_valid_slot = last_valid_slot;
