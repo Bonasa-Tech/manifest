@@ -1964,7 +1964,10 @@ impl<
         )?;
 
         if order_type.is_reversible() {
-            resting_order.set_reverse_spread(last_valid_slot as u16);
+            let reverse_spread: u16 = last_valid_slot
+                .try_into()
+                .map_err(|_| ManifestError::Overflow)?;
+            resting_order.set_reverse_spread(reverse_spread);
         }
 
         if resting_order.is_global() {
