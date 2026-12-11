@@ -10,8 +10,8 @@ use hypertree::{
 };
 #[cfg(not(feature = "certora"))]
 use hypertree::{
-    HyperTreeReadOperations, HyperTreeValueIteratorTrait, HyperTreeWriteOperations, RedBlackTree,
-    RedBlackTreeReadOnly,
+    HyperTreeReadOperations, HyperTreeValueIteratorTrait, HyperTreeWriteOperations, LookupStep,
+    RedBlackTree, RedBlackTreeReadOnly,
 };
 use shank::ShankType;
 use solana_program::pubkey::Pubkey;
@@ -1712,6 +1712,7 @@ impl<
                     // Coalescing may cap this below num_base_atoms_reverse
                     // when the combined order would overflow.
                     let mut reverse_base_atoms_debited: BaseAtoms = num_base_atoms_reverse;
+                    #[cfg(feature = "certora")]
                     let mut reverse_order = RestingOrder::new(
                         maker_trader_index,
                         num_base_atoms_reverse,
@@ -1721,6 +1722,8 @@ impl<
                         is_bid,
                         maker_order_type,
                     )?;
+                    #[cfg(not(feature = "certora"))]
+                    let can_append_at_max: bool;
                     {
                         let (root_index, best_index) = if is_bid {
                             (fixed.bids_root_index, fixed.bids_best_index)
@@ -1728,10 +1731,75 @@ impl<
                             (fixed.asks_root_index, fixed.asks_best_index)
                         };
                         #[cfg(not(feature = "certora"))]
-                        let other_tree = BooksideReadOnly::new(dynamic, root_index, best_index);
+                        let (lookup_index, append_at_max) = {
+                            let other_tree = BooksideReadOnly::new(dynamic, root_index, best_index);
+                            other_tree.lookup_index_with_max_hint(
+                                &|node: &RestingOrder| {
+                                    let node_price = node.get_price();
+                                    match node_price.cmp(&price_reverse) {
+                                        std::cmp::Ordering::Equal => {
+                                            if node.get_trader_index() == maker_trader_index
+                                                && node.get_order_type() == maker_order_type
+                                            {
+                                                LookupStep::Match
+                                            } else {
+                                                LookupStep::EqualNoMatch
+                                            }
+                                        }
+                                        std::cmp::Ordering::Greater => {
+                                            if price_gt_by_one(node_price, price_reverse)
+                                                && node.get_trader_index() == maker_trader_index
+                                                && node.get_order_type() == maker_order_type
+                                            {
+                                                LookupStep::Match
+                                            } else if is_bid {
+                                                LookupStep::Left
+                                            } else {
+                                                LookupStep::Right
+                                            }
+                                        }
+                                        std::cmp::Ordering::Less => {
+                                            if price_gt_by_one(price_reverse, node_price)
+                                                && node.get_trader_index() == maker_trader_index
+                                                && node.get_order_type() == maker_order_type
+                                            {
+                                                LookupStep::Match
+                                            } else if is_bid {
+                                                LookupStep::Right
+                                            } else {
+                                                LookupStep::Left
+                                            }
+                                        }
+                                    }
+                                },
+                                &|max_node: &RestingOrder| {
+                                    let max_price = max_node.get_price();
+                                    if is_bid {
+                                        price_reverse > max_price
+                                            && !price_gt_by_one(price_reverse, max_price)
+                                    } else {
+                                        price_reverse < max_price
+                                            && !price_gt_by_one(max_price, price_reverse)
+                                    }
+                                },
+                                &|max_node: &RestingOrder| {
+                                    if is_bid {
+                                        price_reverse > max_node.get_price()
+                                    } else {
+                                        price_reverse < max_node.get_price()
+                                    }
+                                },
+                            )
+                        };
+                        #[cfg(not(feature = "certora"))]
+                        {
+                            can_append_at_max = append_at_max;
+                        }
                         #[cfg(feature = "certora")]
-                        let other_tree = Bookside::new(dynamic, root_index, best_index);
-                        let lookup_index = other_tree.lookup_index(&reverse_order);
+                        let lookup_index = {
+                            let other_tree = Bookside::new(dynamic, root_index, best_index);
+                            other_tree.lookup_index(&reverse_order)
+                        };
                         if lookup_index != NIL {
                             #[cfg(feature = "certora")]
                             remove_from_orderbook_balance(fixed, dynamic, lookup_index);
@@ -1783,18 +1851,78 @@ impl<
                         let reverse_order_sequence_number: u64 = fixed.order_sequence_number;
                         fixed.order_sequence_number = reverse_order_sequence_number.wrapping_add(1);
 
-                        let order_index = if reusable_order_index != NIL {
-                            std::mem::replace(&mut reusable_order_index, NIL)
-                        } else if is_bid {
-                            get_free_address_on_market_fixed_for_bid_order(fixed, dynamic)
+                        #[cfg(not(feature = "certora"))]
+                        if reusable_order_index != NIL {
+                            let order_index = std::mem::replace(&mut reusable_order_index, NIL);
+                            get_mut_helper::<RBNode<RestingOrder>>(dynamic, order_index)
+                                .get_mut_value()
+                                .update_for_reverse_reuse(
+                                    num_base_atoms_reverse,
+                                    price_reverse,
+                                    reverse_order_sequence_number,
+                                    is_bid,
+                                );
+                            insert_order_in_place_into_tree(
+                                is_bid,
+                                can_append_at_max,
+                                fixed,
+                                dynamic,
+                                order_index,
+                            );
                         } else {
-                            get_free_address_on_market_fixed_for_ask_order(fixed, dynamic)
-                        };
-                        reverse_order.set_sequence_number(reverse_order_sequence_number);
-                        reverse_order.set_reverse_spread(maker_reverse_spread);
-                        insert_order_into_tree(is_bid, fixed, dynamic, order_index, &reverse_order);
+                            let order_index = if is_bid {
+                                get_free_address_on_market_fixed_for_bid_order(fixed, dynamic)
+                            } else {
+                                get_free_address_on_market_fixed_for_ask_order(fixed, dynamic)
+                            };
+                            let mut reverse_order = RestingOrder::new(
+                                maker_trader_index,
+                                num_base_atoms_reverse,
+                                price_reverse,
+                                reverse_order_sequence_number,
+                                NO_EXPIRATION_LAST_VALID_SLOT,
+                                is_bid,
+                                maker_order_type,
+                            )?;
+                            reverse_order.set_reverse_spread(maker_reverse_spread);
+                            if can_append_at_max {
+                                insert_order_at_max_into_tree(
+                                    is_bid,
+                                    fixed,
+                                    dynamic,
+                                    order_index,
+                                    &reverse_order,
+                                );
+                            } else {
+                                insert_order_into_tree(
+                                    is_bid,
+                                    fixed,
+                                    dynamic,
+                                    order_index,
+                                    &reverse_order,
+                                );
+                            }
+                        }
                         #[cfg(feature = "certora")]
-                        set_payload_order(dynamic, order_index);
+                        {
+                            let order_index = if reusable_order_index != NIL {
+                                std::mem::replace(&mut reusable_order_index, NIL)
+                            } else if is_bid {
+                                get_free_address_on_market_fixed_for_bid_order(fixed, dynamic)
+                            } else {
+                                get_free_address_on_market_fixed_for_ask_order(fixed, dynamic)
+                            };
+                            reverse_order.set_sequence_number(reverse_order_sequence_number);
+                            reverse_order.set_reverse_spread(maker_reverse_spread);
+                            insert_order_into_tree(
+                                is_bid,
+                                fixed,
+                                dynamic,
+                                order_index,
+                                &reverse_order,
+                            );
+                            set_payload_order(dynamic, order_index);
+                        }
                     }
 
                     update_balance(
@@ -2326,6 +2454,69 @@ fn record_volume_by_trader_index(
 ) {
     let claimed_seat: &mut ClaimedSeat = get_mut_helper_seat(dynamic, trader_index).get_mut_value();
     claimed_seat.quote_volume = claimed_seat.quote_volume.wrapping_add(amount_atoms);
+}
+
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+fn price_gt_by_one(hi: QuoteAtomsPerBaseAtom, lo: QuoteAtomsPerBaseAtom) -> bool {
+    let (next_lo, carry) = lo.inner[0].overflowing_add(1);
+    hi.inner[0] == next_lo && hi.inner[1] == lo.inner[1].wrapping_add(u64::from(carry))
+}
+
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+fn insert_order_in_place_into_tree(
+    is_bid: bool,
+    at_max: bool,
+    fixed: &mut MarketFixed,
+    dynamic: &mut [u8],
+    order_index: DataIndex,
+) {
+    let mut tree: Bookside = if is_bid {
+        Bookside::new(dynamic, fixed.bids_root_index, fixed.bids_best_index)
+    } else {
+        Bookside::new(dynamic, fixed.asks_root_index, fixed.asks_best_index)
+    };
+    if at_max {
+        tree.insert_at_max_in_place(order_index);
+    } else {
+        tree.insert_in_place(order_index);
+    }
+    if is_bid {
+        fixed.bids_root_index = tree.get_root_index();
+        fixed.bids_best_index = tree.get_max_index();
+    } else {
+        fixed.asks_root_index = tree.get_root_index();
+        fixed.asks_best_index = tree.get_max_index();
+    }
+}
+
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+fn insert_order_at_max_into_tree(
+    is_bid: bool,
+    fixed: &mut MarketFixed,
+    dynamic: &mut [u8],
+    free_address: DataIndex,
+    resting_order: &RestingOrder,
+) {
+    let mut tree: Bookside = if is_bid {
+        Bookside::new(dynamic, fixed.bids_root_index, fixed.bids_best_index)
+    } else {
+        Bookside::new(dynamic, fixed.asks_root_index, fixed.asks_best_index)
+    };
+    tree.insert_at_max_with_payload_type::<{ MarketDataTreeNodeType::RestingOrder as u8 }>(
+        free_address,
+        *resting_order,
+    );
+
+    if is_bid {
+        fixed.bids_root_index = tree.get_root_index();
+        fixed.bids_best_index = tree.get_max_index();
+    } else {
+        fixed.asks_root_index = tree.get_root_index();
+        fixed.asks_best_index = tree.get_max_index();
+    }
 }
 
 #[inline(always)]
