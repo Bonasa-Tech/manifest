@@ -12,8 +12,10 @@ import {
   createFillWatcher,
   estimateBatchDefragCu,
   estimateDefragCu,
+  isTransientNetworkError,
   packCollectTransactions,
   splitBatch,
+  withTransientRetry,
 } from './collect-wrapper-fees';
 
 // Mirrors the script's own constants; a copy here fails the test if either
@@ -393,6 +395,91 @@ const tests: [string, () => void | Promise<void>][] = [
           server.close((error) => (error ? reject(error) : resolve()));
         });
       }
+    },
+  ],
+  [
+    'transient network failures are recognized across error shapes',
+    () => {
+      // undici: bare "fetch failed" with the real code on the cause chain.
+      const undiciError = new TypeError('fetch failed');
+      (undiciError as Error).cause = Object.assign(
+        new Error('connect ECONNRESET'),
+        { code: 'ECONNRESET' },
+      );
+      assert.ok(isTransientNetworkError(undiciError));
+      // web3.js stringifies the cause into its own message, losing the chain.
+      assert.ok(
+        isTransientNetworkError(
+          new Error('failed to get recent blockhash: TypeError: fetch failed'),
+        ),
+      );
+      // Provider-side throttling and gateway errors.
+      assert.ok(
+        isTransientNetworkError(
+          new Error('getLatestBlockhash RPC failed with HTTP 503: bad gateway'),
+        ),
+      );
+      // Real request failures must not be retried.
+      assert.ok(
+        !isTransientNetworkError(
+          new Error('sendTransaction RPC failed: {"BlockhashNotFound":null}'),
+        ),
+      );
+      assert.ok(!isTransientNetworkError(new Error('Simulation failed')));
+    },
+  ],
+  [
+    'withTransientRetry retries transient failures and rethrows the rest',
+    async () => {
+      const delays: number[] = [];
+      const noDelay = (ms: number): Promise<void> => {
+        delays.push(ms);
+        return Promise.resolve();
+      };
+      // Recovers once the network comes back, with doubling backoff.
+      let attempts = 0;
+      const result = await withTransientRetry(
+        'test',
+        () => {
+          attempts += 1;
+          if (attempts < 3) {
+            return Promise.reject(new TypeError('fetch failed'));
+          }
+          return Promise.resolve('ok');
+        },
+        noDelay,
+      );
+      assert.equal(result, 'ok');
+      assert.equal(attempts, 3);
+      assert.deepEqual(delays, [1_000, 2_000]);
+      // A non-transient failure is rethrown without a second attempt.
+      let nonTransientAttempts = 0;
+      await assert.rejects(
+        withTransientRetry(
+          'test',
+          () => {
+            nonTransientAttempts += 1;
+            return Promise.reject(new Error('Simulation failed'));
+          },
+          noDelay,
+        ),
+        /Simulation failed/,
+      );
+      assert.equal(nonTransientAttempts, 1);
+      // A persistent outage is given up on after the attempt budget.
+      let outageAttempts = 0;
+      await assert.rejects(
+        withTransientRetry(
+          'test',
+          () => {
+            outageAttempts += 1;
+            return Promise.reject(new TypeError('fetch failed'));
+          },
+          noDelay,
+        ),
+        /fetch failed/,
+      );
+      assert.equal(outageAttempts, 5);
     },
   ],
 ];

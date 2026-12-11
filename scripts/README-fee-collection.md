@@ -117,7 +117,12 @@ that fails simulation is **halved and retried** rather than ending the run. A
 lone wrapper that still cannot simulate is reported and left for a later pass.
 Five wrappers failing alone in a row is treated as a systemic cause and does
 stop. Send and confirmation failures still stop the run — those are about the
-network, not the batch's contents.
+network, not the batch's contents — but only after a transient-failure budget
+is spent: every RPC call (including blockhash fetches and confirmations)
+retries dropped connections, DNS flaps, and HTTP 429/5xx up to 5 times with
+doubling backoff (~15s of outage) before the failure is treated as real.
+Retrying `sendTransaction` is safe because the resend is byte-identical, so it
+carries the same signature and executes at most once.
 
 ### Execution
 
