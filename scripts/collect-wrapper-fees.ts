@@ -420,22 +420,117 @@ export function describeError(error: unknown): string {
   return parts.join(' <- ');
 }
 
+// A transient network failure gets this many attempts before it is treated as
+// a real outage and allowed to end the pass. The backoff doubles from
+// TRANSIENT_RETRY_BASE_DELAY_MS, so five attempts ride out ~15 seconds of
+// provider or DNS flap - the observed failure mode is a single dropped fetch
+// in an otherwise healthy pass, which used to forfeit the whole pass.
+const TRANSIENT_RETRY_ATTEMPTS = 5;
+const TRANSIENT_RETRY_BASE_DELAY_MS = 1_000;
+
+/** True for failures of the transport rather than of the request: undici's
+ * bare `fetch failed` (DNS, reset, timeout - the real code is on the cause
+ * chain), the same codes when a library surfaces them directly, and HTTP
+ * 429/5xx from the provider. web3.js stringifies the cause into its own
+ * message (`failed to get recent blockhash: TypeError: fetch failed`), so the
+ * message text is checked at every level of the chain, not just the codes. */
+export function isTransientNetworkError(error: unknown): boolean {
+  const transientCodes = new Set([
+    'EAI_AGAIN',
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'EPIPE',
+    'ETIMEDOUT',
+    'UND_ERR_BODY_TIMEOUT',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'UND_ERR_SOCKET',
+  ]);
+  for (
+    let current: unknown = error;
+    current instanceof Error;
+    current = current.cause
+  ) {
+    const code: string | undefined = (current as NodeJS.ErrnoException).code;
+    if (code !== undefined && transientCodes.has(code)) return true;
+    if (
+      current.message.includes('fetch failed') ||
+      current.message.includes('socket hang up') ||
+      /RPC failed with HTTP (429|5\d\d)/.test(current.message)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Retry `operation` through transient network failures with doubling backoff,
+ * rethrowing immediately on anything else. Only safe for operations that are
+ * idempotent to repeat verbatim: reads trivially, and sendTransaction because
+ * a byte-identical resend carries the same signature, which the network
+ * executes at most once. */
+export async function withTransientRetry<T>(
+  label: string,
+  operation: () => Promise<T>,
+  delay: (ms: number) => Promise<void> = (ms) => sleep(ms, () => false),
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (
+        !isTransientNetworkError(error) ||
+        attempt >= TRANSIENT_RETRY_ATTEMPTS
+      ) {
+        throw error;
+      }
+      const backoffMs = TRANSIENT_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
+      console.warn(
+        `  ${label} hit a transient network failure (${describeError(error)}); ` +
+          `retrying in ${backoffMs}ms (attempt ${attempt}/${TRANSIENT_RETRY_ATTEMPTS})...`,
+      );
+      await delay(backoffMs);
+    }
+  }
+}
+
 async function rpc<T>(method: string, params: unknown[]): Promise<T> {
-  const response = await fetch(RPC_URL!, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  // Retrying sendTransaction here is safe because the params - and therefore
+  // the signed transaction and its signature - are identical on every attempt.
+  return withTransientRetry(method, async () => {
+    const response = await fetch(RPC_URL!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    if (!response.ok) {
+      throw new Error(
+        `${method} RPC failed with HTTP ${response.status}: ${await response.text()}`,
+      );
+    }
+    const json = (await response.json()) as RpcResponse<T>;
+    if (json.error !== undefined || json.result === undefined) {
+      throw new Error(`${method} RPC failed: ${JSON.stringify(json.error)}`);
+    }
+    return json.result;
   });
-  if (!response.ok) {
-    throw new Error(
-      `${method} RPC failed with HTTP ${response.status}: ${await response.text()}`,
-    );
-  }
-  const json = (await response.json()) as RpcResponse<T>;
-  if (json.error !== undefined || json.result === undefined) {
-    throw new Error(`${method} RPC failed: ${JSON.stringify(json.error)}`);
-  }
-  return json.result;
+}
+
+/** The latest confirmed blockhash via the retrying `rpc` helper. The web3.js
+ * `connection.getLatestBlockhash` equivalent has no transport retry, and a
+ * single dropped fetch there used to end the entire pass ("failed to get
+ * recent blockhash: TypeError: fetch failed") with the remaining batches
+ * unsent. */
+async function fetchLatestBlockhash(): Promise<{
+  blockhash: string;
+  lastValidBlockHeight: number;
+}> {
+  const { value } = await rpc<{
+    value: { blockhash: string; lastValidBlockHeight: number };
+  }>('getLatestBlockhash', [{ commitment: 'confirmed' }]);
+  return value;
 }
 
 /** True when sendTransaction's preflight rejected the transaction because the
@@ -456,17 +551,22 @@ async function getRentExemptBalances(
     method: 'getMinimumBalanceForRentExemption',
     params: [length, { commitment: 'confirmed' }],
   }));
-  const response = await fetch(RPC_URL!, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(requests),
-  });
-  if (!response.ok) {
-    throw new Error(
-      `Rent-exemption RPC failed with HTTP ${response.status}: ${await response.text()}`,
-    );
-  }
-  const json = (await response.json()) as RpcResponse<number>[];
+  const json = await withTransientRetry(
+    'getMinimumBalanceForRentExemption',
+    async () => {
+      const response = await fetch(RPC_URL!, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(requests),
+      });
+      if (!response.ok) {
+        throw new Error(
+          `Rent-exemption RPC failed with HTTP ${response.status}: ${await response.text()}`,
+        );
+      }
+      return (await response.json()) as RpcResponse<number>[];
+    },
+  );
   if (!Array.isArray(json)) {
     throw new Error('Rent-exemption RPC returned a non-batch response');
   }
@@ -1191,13 +1291,19 @@ Environment:
                   maxRetries: 3,
                 },
               ]);
-              const confirmation = await connection.confirmTransaction(
-                {
-                  signature,
-                  blockhash: value.blockhash,
-                  lastValidBlockHeight: value.lastValidBlockHeight,
-                },
-                'confirmed',
+              // Confirmation is a read, so riding out a transport blip here
+              // retries the poll, never the transaction.
+              const confirmation = await withTransientRetry(
+                'confirmTransaction',
+                () =>
+                  connection.confirmTransaction(
+                    {
+                      signature: signature!,
+                      blockhash: value.blockhash,
+                      lastValidBlockHeight: value.lastValidBlockHeight,
+                    },
+                    'confirmed',
+                  ),
               );
               if (confirmation.value.err !== null) {
                 throw new Error(
@@ -1471,7 +1577,7 @@ Environment:
 
   if (!execute) {
     if (selectedWrapper) {
-      const latestBlockhash = await connection.getLatestBlockhash('confirmed');
+      const latestBlockhash = await fetchLatestBlockhash();
       const message = createCollectMessage(
         batches[0],
         collectorPublicKey,
@@ -1525,8 +1631,7 @@ Environment:
       let landed = false;
       let landedSignature: string | undefined;
       for (let attempt = 1; attempt <= MAX_SEND_ATTEMPTS; attempt++) {
-        const latestBlockhash =
-          await connection.getLatestBlockhash('confirmed');
+        const latestBlockhash = await fetchLatestBlockhash();
         const transaction = await buildSignedTransaction(
           batch,
           collector!,
@@ -1566,9 +1671,15 @@ Environment:
               skipPreflight: false,
             },
           ]);
-          const confirmation = await connection.confirmTransaction(
-            { signature, ...latestBlockhash },
-            'confirmed',
+          // Confirmation is a read, so riding out a transport blip here
+          // retries the poll, never the transaction.
+          const confirmation = await withTransientRetry(
+            'confirmTransaction',
+            () =>
+              connection.confirmTransaction(
+                { signature: signature!, ...latestBlockhash },
+                'confirmed',
+              ),
           );
           if (confirmation.value.err !== null) {
             throw new Error(
