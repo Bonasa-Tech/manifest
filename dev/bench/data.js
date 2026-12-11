@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797005437121,
+  "lastUpdate": 1797007241723,
   "repoUrl": "https://github.com/Bonasa-Tech/manifest",
   "entries": {
     "CU Benchmark": [
@@ -16067,6 +16067,72 @@ window.BENCHMARK_DATA = {
           {
             "name": "MFX_99",
             "value": 2387,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "cyrbritt@gmail.com",
+            "name": "Britt Cyr",
+            "username": "brittcyr"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "76438726f6f112ddb3ec92ddc8fa2faf7a75d551",
+          "message": "Reject truncated reverse spreads (#813)",
+          "timestamp": "2026-12-11T11:36:45-05:00",
+          "tree_id": "5111ae870872bc9e5e87f64b90e4ac60e3a49199",
+          "url": "https://github.com/Bonasa-Tech/manifest/commit/76438726f6f112ddb3ec92ddc8fa2faf7a75d551"
+        },
+        "date": 1797007239839,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "PHX_50",
+            "value": 6748,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_95",
+            "value": 8819,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_99",
+            "value": 10866,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_50",
+            "value": 1140,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_95",
+            "value": 1591,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_99",
+            "value": 2389,
             "range": "",
             "unit": "CU",
             "extra": ""
