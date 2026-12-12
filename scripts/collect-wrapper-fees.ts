@@ -57,7 +57,10 @@ export class PendingFillMarkets {
    * so a frozen pending count is ambiguous without this.
    */
   drainObservationStats(): { fills: number; marketsAdded: number } {
-    const stats = { fills: this.fillsObserved, marketsAdded: this.marketsAdded };
+    const stats = {
+      fills: this.fillsObserved,
+      marketsAdded: this.marketsAdded,
+    };
     this.fillsObserved = 0;
     this.marketsAdded = 0;
     return stats;
@@ -90,10 +93,7 @@ export class PendingFillMarkets {
 type FillWatcher = {
   waitUntilConnected: () => Promise<void>;
   snapshot: () => FillSnapshot;
-  acknowledge: (
-    markets: readonly string[],
-    snapshot: FillSnapshot,
-  ) => number;
+  acknowledge: (markets: readonly string[], snapshot: FillSnapshot) => number;
   pendingCount: () => number;
   /** Fills and new markets observed since the previous call. */
   observationStats: () => { fills: number; marketsAdded: number };
@@ -102,8 +102,8 @@ type FillWatcher = {
 
 /** One in-process, reconnecting subscription to the live Manifest fill feed. */
 export function createFillWatcher(
-  feedUrl =
-    process.env.FILL_FEED_URL ?? 'wss://mfx-feed-mainnet-bonasa.fly.dev',
+  feedUrl = process.env.FILL_FEED_URL ??
+    'wss://mfx-feed-mainnet-bonasa.fly.dev',
   keepaliveMs = 30_000,
 ): FillWatcher {
   const pending = new PendingFillMarkets();
@@ -191,9 +191,7 @@ export function createFillWatcher(
       connected = false;
       if (stopped) return;
       if (!opened) backoffMs = Math.min(backoffMs * 2, 30_000);
-      console.warn(
-        `Fill feed ${closeReason}; reconnecting in ${backoffMs}ms`,
-      );
+      console.warn(`Fill feed ${closeReason}; reconnecting in ${backoffMs}ms`);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
         connect();
@@ -458,7 +456,15 @@ export function isTransientNetworkError(error: unknown): boolean {
     if (
       current.message.includes('fetch failed') ||
       current.message.includes('socket hang up') ||
-      /RPC failed with HTTP (429|5\d\d)/.test(current.message)
+      // undici aborts a response whose connection died mid-body with
+      // `TypeError: terminated` (the socket error is on the cause chain, but
+      // web3.js can stringify it away).
+      current.message === 'terminated' ||
+      /RPC failed with HTTP (429|5\d\d)/.test(current.message) ||
+      // web3.js surfaces HTTP failures as `${status} ${statusText}: ${body}`
+      // ("429 Too Many Requests: ...", "504 Gateway Timeout: <html>"), either
+      // as the whole message or stringified after ": " by a wrapping error.
+      /(^|: )(429|5\d\d) [A-Z]/.test(current.message)
     ) {
       return true;
     }
@@ -812,11 +818,8 @@ export function packCollectTransactions(
         candidate.items.length < configuredCap &&
         (!withDefrag ||
           candidate.cu + wrapperCu <= CU_BUDGET_PER_TRANSACTION) &&
-        (serializedSize(
-          [...candidate.items, wrapper],
-          collector,
-          withDefrag,
-        ) ?? Infinity) <= V1_MAX_TRANSACTION_SIZE,
+        (serializedSize([...candidate.items, wrapper], collector, withDefrag) ??
+          Infinity) <= V1_MAX_TRANSACTION_SIZE,
     );
     if (batch !== undefined) {
       batch.items.push(wrapper);
@@ -1353,9 +1356,7 @@ Environment:
         sweepMarkets,
         relocate: !sweepOnly,
         sweepMarketPubkeys:
-          fillSnapshot === undefined
-            ? undefined
-            : new Set(fillSnapshot.keys()),
+          fillSnapshot === undefined ? undefined : new Set(fillSnapshot.keys()),
         onMarketsSwept:
           fillSnapshot === undefined
             ? undefined

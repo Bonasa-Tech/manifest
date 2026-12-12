@@ -1,6 +1,7 @@
 import { AccountInfo, Connection, PublicKey } from '@solana/web3.js';
 import { ManifestClient } from '../client/ts/src/client';
 import { Market } from '../client/ts/src/market';
+import { withTransientRetry } from './collect-wrapper-fees';
 
 const TOKEN_2022_PROGRAM_ID = new PublicKey(
   'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
@@ -316,8 +317,12 @@ async function main(): Promise<void> {
 
   // Fetch all markets directly from chain
   console.log('Fetching all market program accounts from chain...');
-  const marketAccounts =
-    await ManifestClient.getMarketProgramAccounts(connection);
+  // RPC reads retry through transient network failures (dropped sockets,
+  // 429s, gateway 5xxs); the nightly run used to die on a single bad fetch.
+  const marketAccounts = await withTransientRetry(
+    'getMarketProgramAccounts',
+    () => ManifestClient.getMarketProgramAccounts(connection),
+  );
   console.log(`Found ${marketAccounts.length} markets`);
 
   // Extract unique mints from all markets
@@ -358,7 +363,10 @@ async function main(): Promise<void> {
   for (let i = 0; i < mintList.length; i += BATCH_SIZE) {
     const batch = mintList.slice(i, i + BATCH_SIZE);
     const pubkeys = batch.map((m) => new PublicKey(m));
-    const accounts = await connection.getMultipleAccountsInfo(pubkeys);
+    const accounts = await withTransientRetry(
+      `getMultipleAccountsInfo mints ${i}..${i + batch.length}`,
+      () => connection.getMultipleAccountsInfo(pubkeys),
+    );
     for (let j = 0; j < batch.length; j++) {
       accountMap.set(batch[j], accounts[j]);
     }
@@ -381,8 +389,10 @@ async function main(): Promise<void> {
       continue;
     }
     try {
-      const recheck: AccountInfo<Buffer> | null =
-        await connection.getAccountInfo(new PublicKey(mint));
+      const recheck: AccountInfo<Buffer> | null = await withTransientRetry(
+        `getAccountInfo mint ${mint}`,
+        () => connection.getAccountInfo(new PublicKey(mint)),
+      );
       if (recheck) {
         accountMap.set(mint, recheck);
       } else {
