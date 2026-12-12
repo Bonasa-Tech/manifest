@@ -1970,7 +1970,10 @@ async fn other_orders(
     send(&mut f.ctx, &[ix], &[t]).await
 }
 
-/// A reverse order's spread of 1%, in the units its type takes.
+/// A reverse order's spread in the units its type takes: 1% plain, 6.5 bps
+/// tight. A tight 1% (1_000_000 in 1e-8) does not fit the u16 spread field,
+/// which core rejects as Overflow since silent truncation was removed; 6.5
+/// bps is the widest spread the wrapper itself ever makes tight.
 fn reverse(
     base_atoms: u64,
     mantissa: u32,
@@ -1985,7 +1988,7 @@ fn reverse(
             exponent,
             is_bid,
             OrderType::ReverseTight,
-            1_000_000,
+            65_000,
         )
     } else {
         PlaceOrderParams::new(
