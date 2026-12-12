@@ -419,6 +419,32 @@ const tests: [string, () => void | Promise<void>][] = [
           new Error('getLatestBlockhash RPC failed with HTTP 503: bad gateway'),
         ),
       );
+      // The three failure shapes seen on nightly balance-checker CI runs.
+      // undici aborting a response whose socket died mid-body:
+      const terminatedError = new TypeError('terminated');
+      (terminatedError as Error).cause = Object.assign(
+        new Error('other side closed'),
+        { code: 'UND_ERR_SOCKET' },
+      );
+      assert.ok(isTransientNetworkError(terminatedError));
+      // The same error after web3.js stringifies away the cause chain.
+      assert.ok(isTransientNetworkError(new TypeError('terminated')));
+      // Provider HTTP failures in web3.js's `${status} ${statusText}: ${body}`
+      // format: rate limiting and gateway timeout.
+      assert.ok(
+        isTransientNetworkError(
+          new Error(
+            '429 Too Many Requests: {"error":"RateLimitExceeded","message":"Your request quota has been reached."}',
+          ),
+        ),
+      );
+      assert.ok(
+        isTransientNetworkError(new Error('504 Gateway Timeout: <html>')),
+      );
+      // Status-like numbers inside ordinary payloads must not match.
+      assert.ok(
+        !isTransientNetworkError(new Error('vault shortfall: 429 atoms')),
+      );
       // Real request failures must not be retried.
       assert.ok(
         !isTransientNetworkError(
