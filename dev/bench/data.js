@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797100818830,
+  "lastUpdate": 1797278503406,
   "repoUrl": "https://github.com/Bonasa-Tech/manifest",
   "entries": {
     "CU Benchmark": [
@@ -16199,6 +16199,72 @@ window.BENCHMARK_DATA = {
           {
             "name": "MFX_99",
             "value": 2391,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "cyrbritt@gmail.com",
+            "name": "Britt Cyr",
+            "username": "brittcyr"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "21d04b70e22332166046e96c8fec30dd5233a716",
+          "message": "wrapper: don't count cancelled global orders as freed seat funds (#815)\n\nCancelling a global order credits nothing to the market seat, but the wrapper's cancel accounting added it to freed_*_atoms, letting unaffordable orders through the pre-filter and reverting the batch. Skip global orders and use saturating_add for the freed/balance sums.",
+          "timestamp": "2026-12-14T14:57:42-05:00",
+          "tree_id": "5b6e3548b5e31a4763fea1f934090bab46298dd9",
+          "url": "https://github.com/Bonasa-Tech/manifest/commit/21d04b70e22332166046e96c8fec30dd5233a716"
+        },
+        "date": 1797278501398,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "PHX_50",
+            "value": 6748,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_95",
+            "value": 8819,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_99",
+            "value": 10866,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_50",
+            "value": 1133,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_95",
+            "value": 1573,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_99",
+            "value": 2355,
             "range": "",
             "unit": "CU",
             "extra": ""
