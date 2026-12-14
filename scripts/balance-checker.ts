@@ -11,6 +11,7 @@ import {
   RpcResponseAndContext,
 } from '@solana/web3.js';
 import bs58 from 'bs58';
+import { withTransientRetry } from './collect-wrapper-fees';
 
 const { RPC_URL, DISCORD_WEBHOOK_URL } = process.env;
 
@@ -21,16 +22,20 @@ if (!RPC_URL) {
 async function sendDiscordMessage(content: string): Promise<void> {
   if (!DISCORD_WEBHOOK_URL) return;
 
-  const response = await fetch(DISCORD_WEBHOOK_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content }),
+  // Retried: a transient socket drop on the success message would otherwise
+  // fail the run after a clean pass and page a false fatal error.
+  await withTransientRetry('discord webhook', async () => {
+    const response = await fetch(DISCORD_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content }),
+    });
+    if (!response.ok) {
+      throw new Error(
+        `Failed to send Discord message: ${response.status} ${response.statusText}`,
+      );
+    }
   });
-  if (!response.ok) {
-    throw new Error(
-      `Failed to send Discord message: ${response.status} ${response.statusText}`,
-    );
-  }
 }
 
 async function sendDiscordMessageBestEffort(
@@ -77,28 +82,42 @@ function vaultBalanceAtoms(
 
 const run = async (): Promise<void> => {
   const connection: Connection = new Connection(RPC_URL);
-  const marketPks: PublicKey[] =
-    await ManifestClient.listMarketPublicKeys(connection);
+  // All RPC reads below retry through transient network failures (dropped
+  // sockets, rate limits, 5xx). The nightly CI run makes thousands of
+  // sequential RPC calls over ~30-60 minutes, so a single dropped connection
+  // used to crash the whole pass and page as a fatal error.
+  const marketPks: PublicKey[] = await withTransientRetry(
+    'listMarketPublicKeys',
+    () => ManifestClient.listMarketPublicKeys(connection),
+  );
 
   const mismatchedMarkets: string[] = [];
   for (const marketPk of marketPks) {
     // Load the market directly instead of through ManifestClient: the client
     // unpacks both mints and crashes on markets whose mint account was closed
     // by its issuer, and the mints are not needed to check balances.
-    const marketForMints: Market = await Market.loadFromAddress({
-      connection,
-      address: marketPk,
-    });
+    const marketForMints: Market = await withTransientRetry(
+      `loadMarket ${marketPk.toBase58()}`,
+      () =>
+        Market.loadFromAddress({
+          connection,
+          address: marketPk,
+        }),
+    );
     const baseMint: PublicKey = marketForMints.baseMint();
     const quoteMint: PublicKey = marketForMints.quoteMint();
 
     const parsedAccounts: RpcResponseAndContext<
       (AccountInfo<Buffer | ParsedAccountData> | null)[]
-    > = await connection.getMultipleParsedAccounts([
-      marketPk,
-      getVaultAddress(marketPk, baseMint),
-      getVaultAddress(marketPk, quoteMint),
-    ]);
+    > = await withTransientRetry(
+      `getMultipleParsedAccounts market ${marketPk.toBase58()}`,
+      () =>
+        connection.getMultipleParsedAccounts([
+          marketPk,
+          getVaultAddress(marketPk, baseMint),
+          getVaultAddress(marketPk, quoteMint),
+        ]),
+    );
     const market: Market = Market.loadFromBuffer({
       address: marketPk,
       buffer: parsedAccounts.value[0]?.data! as Buffer,
@@ -177,18 +196,19 @@ const run = async (): Promise<void> => {
   ]); // 10787423733276977665 as little-endian bytes
   const GLOBAL_DISCRIMINANT_BASE58 = bs58.encode(GLOBAL_DISCRIMINANT);
 
-  const globalAccounts = await connection.getProgramAccounts(
-    MANIFEST_PROGRAM_ID,
-    {
-      filters: [
-        {
-          memcmp: {
-            offset: 0,
-            bytes: GLOBAL_DISCRIMINANT_BASE58,
+  const globalAccounts = await withTransientRetry(
+    'getProgramAccounts globals',
+    () =>
+      connection.getProgramAccounts(MANIFEST_PROGRAM_ID, {
+        filters: [
+          {
+            memcmp: {
+              offset: 0,
+              bytes: GLOBAL_DISCRIMINANT_BASE58,
+            },
           },
-        },
-      ],
-    },
+        ],
+      }),
   );
 
   const globalPublicKeys: PublicKey[] = globalAccounts.map(
@@ -210,10 +230,11 @@ const run = async (): Promise<void> => {
       const vault = (global as any).data.vault;
 
       // Fetch both vault and global account from the same slot
-      const parsedAccounts = await connection.getMultipleParsedAccounts([
-        globalAccount.pubkey,
-        vault,
-      ]);
+      const parsedAccounts = await withTransientRetry(
+        `getMultipleParsedAccounts global ${globalAccount.pubkey.toBase58()}`,
+        () =>
+          connection.getMultipleParsedAccounts([globalAccount.pubkey, vault]),
+      );
 
       // Re-load global from the fetched data to ensure consistency
       const refetchedGlobal = Global.loadFromBuffer({
