@@ -127,11 +127,13 @@ fn prepare_cancel_all(
                 sequence_number,
                 Some(index),
             ));
-            if matcher.needs_quote {
-                matcher.freed_quote_atoms += resting_order
+            // Global orders free nothing on the market seat.
+            if matcher.needs_quote && !resting_order.is_global() {
+                let freed = resting_order
                     .get_price()
                     .checked_quote_for_base(resting_order.get_num_base_atoms(), true)
                     .unwrap();
+                matcher.freed_quote_atoms = matcher.freed_quote_atoms.saturating_add(freed);
             }
         }
     }
@@ -149,8 +151,10 @@ fn prepare_cancel_all(
                 sequence_number,
                 Some(index),
             ));
-            if matcher.needs_base {
-                matcher.freed_base_atoms += resting_order.get_num_base_atoms();
+            if matcher.needs_base && !resting_order.is_global() {
+                matcher.freed_base_atoms = matcher
+                    .freed_base_atoms
+                    .saturating_add(resting_order.get_num_base_atoms());
             }
         }
     }
@@ -600,8 +604,12 @@ pub(crate) fn process_batch_update(
     if cancel_all {
         prepare_cancel_all(&mut matcher, &market, market_info.trader_index);
     }
-    let mut remaining_base_atoms = market_info.base_balance + matcher.freed_base_atoms;
-    let mut remaining_quote_atoms = market_info.quote_balance + matcher.freed_quote_atoms;
+    let mut remaining_base_atoms = market_info
+        .base_balance
+        .saturating_add(matcher.freed_base_atoms);
+    let mut remaining_quote_atoms = market_info
+        .quote_balance
+        .saturating_add(matcher.freed_quote_atoms);
     let CancelMatcher {
         wrapper_indices: mut cancel_indices,
         mut core_cancels,

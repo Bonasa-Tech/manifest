@@ -338,15 +338,23 @@ impl<'a> CancelMatcher<'a> {
             order.get_order_sequence_number(),
             Some(order.get_market_data_index()),
         ));
+        // Cancelling a global order frees nothing on the market seat; its
+        // funds stay in the global account.
+        if order.get_order_type() == OrderType::Global {
+            return;
+        }
         if order.get_is_bid() {
             if self.needs_quote {
-                self.freed_quote_atoms += order
+                let freed = order
                     .get_price()
                     .checked_quote_for_base(order.get_num_base_atoms(), true)
                     .unwrap();
+                self.freed_quote_atoms = self.freed_quote_atoms.saturating_add(freed);
             }
         } else if self.needs_base {
-            self.freed_base_atoms += order.get_num_base_atoms();
+            self.freed_base_atoms = self
+                .freed_base_atoms
+                .saturating_add(order.get_num_base_atoms());
         }
     }
 }
