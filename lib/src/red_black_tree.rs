@@ -107,7 +107,78 @@ pub struct RedBlackTreeReadOnly<'a, V: Payload> {
     phantom: std::marker::PhantomData<&'a V>,
 }
 
+/// Decision at a single node during a custom read-only tree lookup.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LookupStep {
+    Match,
+    Left,
+    Right,
+    EqualNoMatch,
+}
+
 impl<'a, V: Payload> RedBlackTreeReadOnly<'a, V> {
+    /// Walk the tree using a single per-node decision callback.
+    pub fn lookup_index_step(&self, step: &impl Fn(&V) -> LookupStep) -> DataIndex {
+        let mut index = self.root_index;
+        while index != NIL {
+            let node = get_helper::<RBNode<V>>(self.data, index);
+            match step(&node.value) {
+                LookupStep::Match => return index,
+                LookupStep::Left => index = node.left,
+                LookupStep::Right => index = node.right,
+                LookupStep::EqualNoMatch => {
+                    let left = Self::new(self.data, node.left, NIL).lookup_index_step(step);
+                    if left != NIL {
+                        return left;
+                    }
+                    index = node.right;
+                }
+            }
+        }
+        NIL
+    }
+
+    /// Search for a matching entry, checking the cached maximum first.
+    ///
+    /// - `step(node)` compares `node` to the search key and tests identity in
+    ///   one pass.
+    /// - `strictly_past_max(max_node)` returns true when `target > max_node`
+    ///   in tree order AND no entry in the tree (including any off-by-one
+    ///   neighbors) can match `target`.
+    /// - `strictly_greater_than_max(max_node)` returns true when
+    ///   `target > max_node` in tree order.
+    ///
+    /// Returns `(matched_index, can_append_at_max)`. When `matched_index == NIL`
+    /// and `can_append_at_max == true`, the caller can insert via
+    /// `RedBlackTree::insert_at_max_with_payload_type` without descending again.
+    pub fn lookup_index_with_max_hint(
+        &self,
+        step: &impl Fn(&V) -> LookupStep,
+        strictly_past_max: &impl Fn(&V) -> bool,
+        strictly_greater_than_max: &impl Fn(&V) -> bool,
+    ) -> (DataIndex, bool) {
+        if self.root_index == NIL {
+            return (NIL, true);
+        }
+        let mut can_append_at_max = false;
+        if self.max_index != NIL {
+            let max_node = get_helper::<RBNode<V>>(self.data, self.max_index);
+            if max_node.right == NIL {
+                if strictly_past_max(&max_node.value) {
+                    return (NIL, true);
+                }
+                if strictly_greater_than_max(&max_node.value) {
+                    can_append_at_max = true;
+                }
+            }
+            if matches!(step(&max_node.value), LookupStep::Match) {
+                return (self.max_index, false);
+            }
+        }
+        let found = self.lookup_index_step(step);
+        (found, found == NIL && can_append_at_max)
+    }
+
     /// Find an entry using a tree-order comparison and an identity predicate.
     /// `compare` compares the stored value to the search key in the tree's
     /// ordering. Only entries that compare equal are passed to `matches`.
@@ -1238,6 +1309,80 @@ impl<'a, V: Payload> HyperTreeWriteOperations<'a, V> for RedBlackTree<'a, V> {
             return;
         }
         if index == self.max_index {
+            // Top-of-book fills always remove the cached maximum. Read the
+            // node once: a true maximum has no right child, so it is never
+            // internal and its predecessor is either the rightmost node of its
+            // left subtree or its direct parent.
+            let node: &RBNode<V> = get_helper::<RBNode<V>>(self.data, index);
+            let (left, right, parent, removed_color) =
+                (node.left, node.right, node.parent, node.color);
+            if right == NIL {
+                if left != NIL {
+                    let mut pred = left;
+                    loop {
+                        let pred_node: &RBNode<V> = get_helper::<RBNode<V>>(self.data, pred);
+                        if pred_node.right == NIL {
+                            break;
+                        }
+                        pred = pred_node.right;
+                    }
+                    self.max_index = pred;
+                    // Splice `left` directly in place of `index` and absorb the
+                    // lost black (a sole child in a valid RB tree is red).
+                    {
+                        let left_node: &mut RBNode<V> =
+                            get_mut_helper::<RBNode<V>>(self.data, left);
+                        left_node.parent = parent;
+                        left_node.color = Color::Black;
+                    }
+                    if parent == NIL {
+                        self.root_index = left;
+                    } else {
+                        let parent_node: &mut RBNode<V> =
+                            get_mut_helper::<RBNode<V>>(self.data, parent);
+                        if parent_node.right == index {
+                            parent_node.right = left;
+                        } else {
+                            debug_assert_eq!(parent_node.left, index);
+                            parent_node.left = left;
+                        }
+                    }
+                    return;
+                }
+                if parent == NIL {
+                    self.root_index = NIL;
+                    self.max_index = NIL;
+                    return;
+                }
+                let was_right_child = {
+                    let parent_node: &mut RBNode<V> =
+                        get_mut_helper::<RBNode<V>>(self.data, parent);
+                    if parent_node.right == index {
+                        parent_node.right = NIL;
+                        true
+                    } else {
+                        debug_assert_eq!(parent_node.left, index);
+                        parent_node.left = NIL;
+                        false
+                    }
+                };
+                self.max_index = if was_right_child {
+                    parent
+                } else {
+                    self.get_next_lower_index::<V>(parent)
+                };
+                if removed_color == Color::Red {
+                    return;
+                }
+                let mut nodes_to_fix: (DataIndex, DataIndex) = (NIL, parent);
+                loop {
+                    nodes_to_fix = self.remove_fix(nodes_to_fix.0, nodes_to_fix.1);
+                    if nodes_to_fix.0 == NIL && nodes_to_fix.1 == NIL {
+                        break;
+                    }
+                }
+                return;
+            }
             trace!(
                 "TREE max {}->{}",
                 self.max_index,
@@ -1274,6 +1419,158 @@ impl<'a, V: Payload> HyperTreeWriteOperations<'a, V> for RedBlackTree<'a, V> {
 }
 
 impl<'a, V: Payload> RedBlackTree<'a, V> {
+    /// Insert a detached node whose payload and payload_type are already
+    /// initialized at `index` directly as the new strictly-greater maximum
+    /// (or as root if empty). Avoids copying `V` by value (`sol_memcpy_`).
+    pub fn insert_at_max_in_place(&mut self, index: DataIndex) {
+        trace!("TREE insert_at_max_in_place {index}");
+        if self.root_index == NIL {
+            self.root_index = index;
+            self.max_index = index;
+            let node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, index);
+            node.left = NIL;
+            node.right = NIL;
+            node.parent = NIL;
+            node.color = Color::Black;
+            return;
+        }
+        let old_max_index = self.max_index;
+        debug_assert_ne!(old_max_index, NIL);
+        let parent_color = {
+            let max_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, old_max_index);
+            debug_assert_eq!(max_node.right, NIL);
+            max_node.right = index;
+            max_node.color
+        };
+        self.max_index = index;
+        {
+            let node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, index);
+            node.left = NIL;
+            node.right = NIL;
+            node.parent = old_max_index;
+            node.color = Color::Red;
+        }
+        if parent_color == Color::Black {
+            #[cfg(test)]
+            self.verify_rb_tree::<V>();
+            return;
+        }
+        let mut node_to_fix: DataIndex = self.insert_fix_red_parent(index, old_max_index, false);
+        while node_to_fix != NIL {
+            node_to_fix = self.insert_fix(node_to_fix);
+        }
+        #[cfg(test)]
+        self.verify_rb_tree::<V>()
+    }
+
+    /// Insert a detached node whose payload and payload_type are already
+    /// initialized at `index`. Avoids copying `V` by value (`sol_memcpy_`).
+    pub fn insert_in_place(&mut self, index: DataIndex) {
+        trace!("TREE insert_in_place {index}");
+        if self.root_index == NIL {
+            self.root_index = index;
+            self.max_index = index;
+            let node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, index);
+            node.left = NIL;
+            node.right = NIL;
+            node.parent = NIL;
+            node.color = Color::Black;
+            return;
+        }
+        let value = *get_helper::<RBNode<V>>(self.data, index).get_value();
+        let old_max_index = self.max_index;
+        let append_to_max = old_max_index != NIL && {
+            let max_node: &RBNode<V> = get_helper::<RBNode<V>>(self.data, old_max_index);
+            if max_node.value.cmp(&value) == Ordering::Less {
+                self.max_index = index;
+                max_node.right == NIL
+            } else {
+                false
+            }
+        };
+        let (parent_index, parent_color, is_left) = if append_to_max {
+            let max_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, old_max_index);
+            max_node.right = index;
+            (old_max_index, max_node.color, false)
+        } else {
+            self.link_new_leaf(&value, index)
+        };
+        {
+            let node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, index);
+            node.left = NIL;
+            node.right = NIL;
+            node.parent = parent_index;
+            node.color = Color::Red;
+        }
+        if parent_color == Color::Black {
+            #[cfg(test)]
+            self.verify_rb_tree::<V>();
+            return;
+        }
+        let mut node_to_fix: DataIndex = self.insert_fix_red_parent(index, parent_index, is_left);
+        while node_to_fix != NIL {
+            node_to_fix = self.insert_fix(node_to_fix);
+        }
+        #[cfg(test)]
+        self.verify_rb_tree::<V>()
+    }
+
+    /// Append a new strictly-greater maximum directly to `self.max_index.right`
+    /// (or as root if the tree is empty). Caller must already have verified
+    /// that either `self.root_index == NIL` or `self.max_index != NIL`,
+    /// `max_node.right == NIL`, and `max_node.value < value`.
+    pub fn insert_at_max_with_payload_type<const PAYLOAD_TYPE: u8>(
+        &mut self,
+        index: DataIndex,
+        value: V,
+    ) {
+        trace!("TREE insert_at_max {index}");
+        if self.root_index == NIL {
+            self.root_index = index;
+            self.max_index = index;
+            *get_mut_helper::<RBNode<V>>(self.data, index) = RBNode {
+                left: NIL,
+                right: NIL,
+                parent: NIL,
+                color: Color::Black,
+                value,
+                payload_type: PAYLOAD_TYPE,
+                _unused_padding: 0,
+            };
+            return;
+        }
+        let old_max_index = self.max_index;
+        debug_assert_ne!(old_max_index, NIL);
+        let parent_color = {
+            let max_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, old_max_index);
+            debug_assert_eq!(max_node.right, NIL);
+            debug_assert_eq!(max_node.value.cmp(&value), Ordering::Less);
+            max_node.right = index;
+            max_node.color
+        };
+        self.max_index = index;
+        *get_mut_helper::<RBNode<V>>(self.data, index) = RBNode {
+            left: NIL,
+            right: NIL,
+            parent: old_max_index,
+            color: Color::Red,
+            value,
+            payload_type: PAYLOAD_TYPE,
+            _unused_padding: 0,
+        };
+        if parent_color == Color::Black {
+            #[cfg(test)]
+            self.verify_rb_tree::<V>();
+            return;
+        }
+        let mut node_to_fix: DataIndex = self.insert_fix_red_parent(index, old_max_index, false);
+        while node_to_fix != NIL {
+            node_to_fix = self.insert_fix(node_to_fix);
+        }
+        #[cfg(test)]
+        self.verify_rb_tree::<V>()
+    }
+
     /// Insert and rebalance, initializing the payload tag with the node to
     /// avoid a separate tag write. The index must be detached from every tree.
     pub fn insert_with_payload_type<const PAYLOAD_TYPE: u8>(&mut self, index: DataIndex, value: V) {
@@ -1309,12 +1606,13 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
                 false
             }
         };
-        let parent_index = if append_to_max {
+        let (parent_index, parent_color, is_left) = if append_to_max {
             // Legacy trees can have a stale cached maximum with a right
             // subtree. Only append when its right link is empty. Equal keys
             // still take the ordinary insertion path to preserve FIFO.
-            self.set_right_index::<V>(old_max_index, index);
-            old_max_index
+            let max_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, old_max_index);
+            max_node.right = index;
+            (old_max_index, max_node.color, false)
         } else {
             self.link_new_leaf(&value, index)
         };
@@ -1330,13 +1628,18 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
             _unused_padding: 0,
         };
 
+        // A black parent needs no rebalancing; skip the first insert_fix call
+        // and its redundant node reads.
+        if parent_color == Color::Black {
+            #[cfg(test)]
+            self.verify_rb_tree::<V>();
+            return;
+        }
+
         // Avoid recursion by doing a loop here.
-        let mut node_to_fix: DataIndex = index;
-        loop {
+        let mut node_to_fix: DataIndex = self.insert_fix_red_parent(index, parent_index, is_left);
+        while node_to_fix != NIL {
             node_to_fix = self.insert_fix(node_to_fix);
-            if node_to_fix == NIL {
-                break;
-            }
         }
 
         #[cfg(test)]
@@ -1508,6 +1811,82 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
         }
     }
 
+    /// Left-rotate `index` (`G`) and recolor both `G` and its promoted right
+    /// child `P` in the same node borrows, avoiding separate `set_color` passes.
+    fn rotate_left_colored(&mut self, index: DataIndex, g_color: Color, p_color: Color) {
+        let g_index: DataIndex = index;
+        let g_node: &RBNode<V> = get_helper::<RBNode<V>>(self.data, g_index);
+        let (p_index, gg_index): (DataIndex, DataIndex) = (g_node.right, g_node.parent);
+
+        let y_index: DataIndex = {
+            let p_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, p_index);
+            let y_index: DataIndex = p_node.left;
+            p_node.parent = gg_index;
+            p_node.left = g_index;
+            p_node.color = p_color;
+            y_index
+        };
+
+        self.set_parent_index::<V>(y_index, g_index);
+
+        {
+            let g_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, g_index);
+            g_node.parent = p_index;
+            g_node.right = y_index;
+            g_node.color = g_color;
+        }
+
+        if gg_index == NIL {
+            self.root_index = p_index;
+        } else {
+            let gg_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, gg_index);
+            if gg_node.left == g_index {
+                gg_node.left = p_index;
+            } else {
+                debug_assert_eq!(gg_node.right, g_index);
+                gg_node.right = p_index;
+            }
+        }
+    }
+
+    /// Right-rotate `index` (`G`) and recolor both `G` and its promoted left
+    /// child `P` in the same node borrows, avoiding separate `set_color` passes.
+    fn rotate_right_colored(&mut self, index: DataIndex, g_color: Color, p_color: Color) {
+        let g_index: DataIndex = index;
+        let g_node: &RBNode<V> = get_helper::<RBNode<V>>(self.data, g_index);
+        let (p_index, gg_index): (DataIndex, DataIndex) = (g_node.left, g_node.parent);
+
+        let y_index: DataIndex = {
+            let p_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, p_index);
+            let y_index: DataIndex = p_node.right;
+            p_node.parent = gg_index;
+            p_node.right = g_index;
+            p_node.color = p_color;
+            y_index
+        };
+
+        self.set_parent_index::<V>(y_index, g_index);
+
+        {
+            let g_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, g_index);
+            g_node.parent = p_index;
+            g_node.left = y_index;
+            g_node.color = g_color;
+        }
+
+        if gg_index == NIL {
+            self.root_index = p_index;
+        } else {
+            let gg_node: &mut RBNode<V> = get_mut_helper::<RBNode<V>>(self.data, gg_index);
+            if gg_node.left == g_index {
+                gg_node.left = p_index;
+            } else {
+                debug_assert_eq!(gg_node.right, g_index);
+                gg_node.right = p_index;
+            }
+        }
+    }
+
     fn remove_fix(
         &mut self,
         current_index: DataIndex,
@@ -1532,18 +1911,22 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
             parent.right
         };
         let parent_color: Color = parent.color;
-        let sibling_color: Color = self.get_color::<V>(sibling_index);
+        let (sibling_color, sibling_left_child_index, sibling_right_child_index) =
+            if sibling_index == NIL {
+                (Color::Black, NIL, NIL)
+            } else {
+                let sibling: &RBNode<V> = get_helper::<RBNode<V>>(self.data, sibling_index);
+                (sibling.color, sibling.left, sibling.right)
+            };
 
         // A red sibling is rotated first. Its children's colors do not affect
         // this step; the next iteration handles the new black sibling.
         if sibling_color == Color::Red {
             if sibling_is_left {
-                self.rotate_right::<V>(parent_index);
+                self.rotate_right_colored(parent_index, Color::Red, Color::Black);
             } else {
-                self.rotate_left::<V>(parent_index);
+                self.rotate_left_colored(parent_index, Color::Red, Color::Black);
             }
-            self.set_color::<V>(parent_index, Color::Red);
-            self.set_color::<V>(sibling_index, Color::Black);
             return (current_index, parent_index);
         }
 
@@ -1551,29 +1934,21 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
         // the repair regardless of the inner child's color. Only inspect the
         // inner child when the outer child is black.
         if sibling_is_left {
-            let sibling_left_child_index: DataIndex = self.get_left_index::<V>(sibling_index);
             if self.get_color::<V>(sibling_left_child_index) == Color::Red {
                 self.set_color::<V>(sibling_left_child_index, Color::Black);
-                self.set_color::<V>(parent_index, Color::Black);
-                self.set_color::<V>(sibling_index, parent_color);
-                self.rotate_right::<V>(parent_index);
+                self.rotate_right_colored(parent_index, Color::Black, parent_color);
                 return (NIL, NIL);
             }
-            let sibling_right_child_index: DataIndex = self.get_right_index::<V>(sibling_index);
             if self.get_color::<V>(sibling_right_child_index) == Color::Red {
                 self.rotate_double::<true>(parent_index, parent_color, Color::Black, Color::Black);
                 return (NIL, NIL);
             }
         } else {
-            let sibling_right_child_index: DataIndex = self.get_right_index::<V>(sibling_index);
             if self.get_color::<V>(sibling_right_child_index) == Color::Red {
                 self.set_color::<V>(sibling_right_child_index, Color::Black);
-                self.set_color::<V>(parent_index, Color::Black);
-                self.set_color::<V>(sibling_index, parent_color);
-                self.rotate_left::<V>(parent_index);
+                self.rotate_left_colored(parent_index, Color::Black, parent_color);
                 return (NIL, NIL);
             }
-            let sibling_left_child_index: DataIndex = self.get_left_index::<V>(sibling_index);
             if self.get_color::<V>(sibling_left_child_index) == Color::Red {
                 self.rotate_double::<false>(parent_index, parent_color, Color::Black, Color::Black);
                 return (NIL, NIL);
@@ -1591,9 +1966,9 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
         }
     }
 
-    /// Link the new leaf from its parent and return that parent's index.
+    /// Link the new leaf from its parent and return `(parent_index, parent_color, is_left)`.
     /// The caller initializes the leaf before running insertion repair.
-    fn link_new_leaf(&mut self, value: &V, new_node_index: DataIndex) -> DataIndex {
+    fn link_new_leaf(&mut self, value: &V, new_node_index: DataIndex) -> (DataIndex, Color, bool) {
         let mut current_parent: &RBNode<V> = get_helper::<RBNode<V>>(self.data, self.root_index);
         let mut current_parent_index: DataIndex = self.root_index;
 
@@ -1612,19 +1987,73 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
             current_parent = get_helper::<RBNode<V>>(self.data, child);
             current_parent_index = child;
         };
+        let parent_node: &mut RBNode<V> =
+            get_mut_helper::<RBNode<V>>(self.data, current_parent_index);
         if insert_on_right {
-            self.set_right_index::<V>(current_parent_index, new_node_index);
+            parent_node.right = new_node_index;
         } else {
-            self.set_left_index::<V>(current_parent_index, new_node_index);
+            parent_node.left = new_node_index;
         }
 
-        current_parent_index
+        (current_parent_index, parent_node.color, !insert_on_right)
     }
 
     // Only publicly visible for formal verification.
     #[cfg(feature = "certora")]
     pub fn certora_insert_fix(&mut self, index_to_fix: DataIndex) -> DataIndex {
         self.insert_fix(index_to_fix)
+    }
+
+    /// Repair a red node whose parent is already known to be red and whose
+    /// side (`current_is_left`) is known, avoiding redundant node reads.
+    #[inline(always)]
+    fn insert_fix_red_parent(
+        &mut self,
+        _index_to_fix: DataIndex,
+        parent_index: DataIndex,
+        current_is_left: bool,
+    ) -> DataIndex {
+        let grandparent_index: DataIndex = self.get_parent_index::<V>(parent_index);
+        if grandparent_index == NIL {
+            self.set_color::<V>(parent_index, Color::Black);
+            return NIL;
+        }
+        let grandparent: &RBNode<V> = get_helper::<RBNode<V>>(self.data, grandparent_index);
+        let parent_is_left: bool = grandparent.left == parent_index;
+        let grandparent_color: Color = grandparent.color;
+        let uncle_index: DataIndex = if parent_is_left {
+            grandparent.right
+        } else {
+            grandparent.left
+        };
+        if self.get_color::<V>(uncle_index) == Color::Red {
+            self.set_color::<V>(parent_index, Color::Black);
+            self.set_color::<V>(uncle_index, Color::Black);
+            self.set_color::<V>(grandparent_index, Color::Red);
+            return grandparent_index;
+        }
+        if parent_is_left {
+            if current_is_left {
+                self.rotate_right_colored(grandparent_index, Color::Red, grandparent_color);
+            } else {
+                self.rotate_double::<true>(
+                    grandparent_index,
+                    grandparent_color,
+                    Color::Red,
+                    Color::Red,
+                );
+            }
+        } else if current_is_left {
+            self.rotate_double::<false>(
+                grandparent_index,
+                grandparent_color,
+                Color::Red,
+                Color::Red,
+            );
+        } else {
+            self.rotate_left_colored(grandparent_index, Color::Red, grandparent_color);
+        }
+        NIL
     }
 
     #[inline(always)]
@@ -1636,13 +2065,17 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
 
         // Check the color of the parent. If it is black, then nothing left to do.
         let parent_index: DataIndex = self.get_parent_index::<V>(index_to_fix);
-        let parent_color: Color = self.get_color::<V>(parent_index);
+        let (parent_color, grandparent_index, current_is_left) = if parent_index == NIL {
+            (Color::Black, NIL, false)
+        } else {
+            let parent: &RBNode<V> = get_helper::<RBNode<V>>(self.data, parent_index);
+            (parent.color, parent.parent, parent.left == index_to_fix)
+        };
 
         if parent_color == Color::Black {
             return NIL;
         }
 
-        let grandparent_index: DataIndex = self.get_parent_index::<V>(parent_index);
         if grandparent_index == NIL {
             self.set_color::<V>(parent_index, Color::Black);
             return NIL;
@@ -1678,8 +2111,6 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
             return grandparent_index;
         }
 
-        let current_is_left: bool = self.get_left_index::<V>(parent_index) == index_to_fix;
-
         trace!("FIX G=[{grandparent_index}:{grandparent_color:?}] P=[{parent_index}:{parent_color:?}] Pi={parent_is_left} Ci={current_is_left}");
 
         // Repair starts at a new red leaf or at a grandparent just recolored
@@ -1688,9 +2119,7 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
         if parent_is_left {
             if current_is_left {
                 // Uncle is black, left left.
-                self.rotate_right::<V>(grandparent_index);
-                self.set_color::<V>(grandparent_index, parent_color);
-                self.set_color::<V>(parent_index, grandparent_color);
+                self.rotate_right_colored(grandparent_index, parent_color, grandparent_color);
             } else {
                 // Uncle is black, left right.
                 self.rotate_double::<true>(
@@ -1710,9 +2139,7 @@ impl<'a, V: Payload> RedBlackTree<'a, V> {
             );
         } else {
             // Uncle is black, right right.
-            self.rotate_left::<V>(grandparent_index);
-            self.set_color::<V>(grandparent_index, parent_color);
-            self.set_color::<V>(parent_index, grandparent_color);
+            self.rotate_left_colored(grandparent_index, parent_color, grandparent_color);
         }
         NIL
     }
@@ -3558,5 +3985,94 @@ mod tagged_insert_tests {
             assert_eq!(actual.get_max_index(), reference.get_max_index());
             assert_eq!(actual.data, reference.data);
         }
+    }
+
+    #[test]
+    fn insert_at_max_and_in_place_match_standard_insert() {
+        let stride = std::mem::size_of::<RBNode<TestOrderBid>>();
+        let n = 64usize;
+        let mut in_place_data = vec![0u8; stride * n];
+        let mut ref_data = vec![0u8; stride * n];
+        let mut in_place = RedBlackTree::<TestOrderBid>::new(&mut in_place_data, NIL, NIL);
+        let mut reference = RedBlackTree::<TestOrderBid>::new(&mut ref_data, NIL, NIL);
+
+        for i in 0..n {
+            let index = (i * stride) as DataIndex;
+            let value = TestOrderBid::new((i as u64 + 1) * 10);
+            {
+                let node = get_mut_helper::<RBNode<TestOrderBid>>(in_place.data, index);
+                node.set_payload_type(2);
+                *node.get_mut_value() = value;
+            }
+            in_place.insert_at_max_in_place(index);
+            reference.insert_with_payload_type::<2>(index, value);
+
+            assert_eq!(in_place.get_root_index(), reference.get_root_index());
+            assert_eq!(in_place.get_max_index(), reference.get_max_index());
+            assert_eq!(in_place.data, reference.data);
+        }
+
+        // Sweep removing the maximum all the way down to empty.
+        while in_place.get_max_index() != NIL {
+            let max_idx = in_place.get_max_index();
+            in_place.remove_by_index(max_idx);
+            reference.remove_by_index(max_idx);
+            assert_eq!(in_place.get_root_index(), reference.get_root_index());
+            assert_eq!(in_place.get_max_index(), reference.get_max_index());
+            in_place.verify_rb_tree::<TestOrderBid>();
+        }
+        assert_eq!(in_place.get_root_index(), NIL);
+        assert_eq!(reference.get_root_index(), NIL);
+    }
+
+    #[test]
+    fn lookup_index_with_max_hint_handles_past_max_match_and_mid_tree() {
+        let stride = std::mem::size_of::<RBNode<TestOrderBid>>();
+        let values = [10u64, 20, 30, 40, 50, 60, 70];
+        let mut data = vec![0u8; stride * values.len()];
+        let mut tree = RedBlackTree::<TestOrderBid>::new(&mut data, NIL, NIL);
+        for (i, &v) in values.iter().enumerate() {
+            tree.insert((i * stride) as DataIndex, TestOrderBid::new(v));
+        }
+        let ro = RedBlackTreeReadOnly::<TestOrderBid>::new(
+            tree.data,
+            tree.get_root_index(),
+            tree.get_max_index(),
+        );
+        let lookup = |target: u64| {
+            ro.lookup_index_with_max_hint(
+                &|node: &TestOrderBid| match node.order_id().cmp(&target) {
+                    Ordering::Equal => LookupStep::Match,
+                    Ordering::Greater => {
+                        if node.order_id() == target + 1 {
+                            LookupStep::Match
+                        } else {
+                            LookupStep::Left
+                        }
+                    }
+                    Ordering::Less => {
+                        if target == node.order_id() + 1 {
+                            LookupStep::Match
+                        } else {
+                            LookupStep::Right
+                        }
+                    }
+                },
+                &|max_node: &TestOrderBid| target > max_node.order_id() + 1,
+                &|max_node: &TestOrderBid| target > max_node.order_id(),
+            )
+        };
+
+        // Strictly past max (+2): O(1) miss and append-at-max hint.
+        assert_eq!(lookup(72), (NIL, true));
+        // Off-by-one above max: coalesces into max.
+        assert_eq!(lookup(71), (tree.get_max_index(), false));
+        // Exact match at max: coalesces into max.
+        assert_eq!(lookup(70), (tree.get_max_index(), false));
+        // Mid-tree exact & off-by-one hits.
+        assert_eq!(lookup(30), ((2 * stride) as DataIndex, false));
+        assert_eq!(lookup(31), ((2 * stride) as DataIndex, false));
+        // Mid-tree miss.
+        assert_eq!(lookup(35), (NIL, false));
     }
 }
