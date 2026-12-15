@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797278503406,
+  "lastUpdate": 1797367210629,
   "repoUrl": "https://github.com/Bonasa-Tech/manifest",
   "entries": {
     "CU Benchmark": [
@@ -16265,6 +16265,72 @@ window.BENCHMARK_DATA = {
           {
             "name": "MFX_99",
             "value": 2355,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "cyrbritt@gmail.com",
+            "name": "Britt Cyr",
+            "username": "brittcyr"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b6d725c05e12c8f8ed54387067af0732e62b5791",
+          "message": "Close empty wrappers during fee collection (#818)\n\n* Close empty wrappers during fee collection\n\n* Use explicit types in wrapper close Rust code",
+          "timestamp": "2026-12-15T15:36:07-05:00",
+          "tree_id": "889b951463094bde6113b8a152d61d4f4265bf93",
+          "url": "https://github.com/Bonasa-Tech/manifest/commit/b6d725c05e12c8f8ed54387067af0732e62b5791"
+        },
+        "date": 1797367208794,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "PHX_50",
+            "value": 6748,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_95",
+            "value": 8819,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "PHX_99",
+            "value": 10866,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_50",
+            "value": 1134,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_95",
+            "value": 1571,
+            "range": "",
+            "unit": "CU",
+            "extra": ""
+          },
+          {
+            "name": "MFX_99",
+            "value": 2353,
             "range": "",
             "unit": "CU",
             "extra": ""
