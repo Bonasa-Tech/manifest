@@ -7,7 +7,7 @@ use solana_program::{
 /// Close the wrapper and send its lamports to the signing fee collector. Supply every
 /// tracked market, including any retired markets, in any order.
 pub fn close_instruction(wrapper_state: &Pubkey, markets: &[Pubkey]) -> Instruction {
-    let mut accounts = vec![
+    let mut accounts: Vec<AccountMeta> = vec![
         AccountMeta::new(*wrapper_state, false),
         AccountMeta::new(crate::COLLECTOR, true),
     ];

@@ -1,12 +1,19 @@
-use hypertree::{get_helper, HyperTreeValueIteratorTrait, NIL};
+use hypertree::{get_helper, DataIndex, HyperTreeValueIteratorTrait, NIL};
 use manifest::{
     program::get_dynamic_account,
     quantities::{BaseAtoms, QuoteAtoms},
     require,
-    state::{get_helper_seat, MarketFixed, MarketRef, RestingOrder, MARKET_FIXED_SIZE},
+    state::{
+        claimed_seat::ClaimedSeat, get_helper_seat, BooksideReadOnly, MarketFixed, MarketRef,
+        RestingOrder, MARKET_FIXED_SIZE,
+    },
     validation::{AccountViewExt, ManifestAccountInfo, Signer},
 };
-use pinocchio::{account::AccountView, error::ProgramError, ProgramResult};
+use pinocchio::{
+    account::{AccountView, Ref},
+    error::ProgramError,
+    ProgramResult,
+};
 use solana_sdk_ids::system_program;
 
 use crate::{
@@ -29,21 +36,21 @@ pub(crate) fn process_close(accounts: &[AccountView], data: &[u8]) -> ProgramRes
         ProgramError::InvalidAccountData,
         "Expected a writable wrapper state"
     )?;
-    let wrapper = WrapperStateAccountInfo::new(wrapper)?;
-    let collector = Signer::new_payer(collector)?;
+    let wrapper: WrapperStateAccountInfo = WrapperStateAccountInfo::new(wrapper)?;
+    let collector: Signer = Signer::new_payer(collector)?;
     require!(
         *collector.pubkey() == crate::COLLECTOR && collector.pubkey() != wrapper.pubkey(),
         ProgramError::InvalidArgument,
         "Expected the writable fee collector"
     )?;
     {
-        let wrapper_data = wrapper.try_borrow()?;
-        let (header, dynamic) = wrapper_data.split_at(WRAPPER_FIXED_SIZE);
+        let wrapper_data: Ref<[u8]> = wrapper.try_borrow()?;
+        let (header, dynamic): (&[u8], &[u8]) = wrapper_data.split_at(WRAPPER_FIXED_SIZE);
         let fixed: &ManifestWrapperStateFixed = get_helper(header, 0);
-        let tracked_markets =
+        let tracked_markets: MarketInfosTreeReadOnly =
             MarketInfosTreeReadOnly::new(dynamic, fixed.market_infos_root_index, NIL);
         for (_, info) in tracked_markets.iter::<MarketInfo>() {
-            let market = markets
+            let market: &AccountView = markets
                 .iter()
                 .find(|account| account.pubkey() == &info.market)
                 .ok_or(ProgramError::NotEnoughAccountKeys)?;
@@ -55,23 +62,23 @@ pub(crate) fn process_close(accounts: &[AccountView], data: &[u8]) -> ProgramRes
             if market.data_len() < MARKET_FIXED_SIZE {
                 return Err(ProgramError::InvalidAccountData);
             }
-            let market = ManifestAccountInfo::<MarketFixed>::new(market)?;
-            let market_data = market.try_borrow()?;
+            let market: ManifestAccountInfo<MarketFixed> = ManifestAccountInfo::new(market)?;
+            let market_data: Ref<[u8]> = market.try_borrow()?;
             let state: MarketRef = get_dynamic_account(&market_data);
             // Defrag can reclaim the seat and reuse its cached index.
-            let trader_index = state.get_trader_index(&fixed.trader);
+            let trader_index: DataIndex = state.get_trader_index(&fixed.trader);
             if trader_index == NIL {
                 continue;
             }
-            let seat = get_helper_seat(state.dynamic, trader_index).get_value();
+            let seat: &ClaimedSeat = get_helper_seat(state.dynamic, trader_index).get_value();
             require!(
                 seat.base_withdrawable_balance == BaseAtoms::ZERO
                     && seat.quote_withdrawable_balance == QuoteAtoms::ZERO,
                 ProgramError::InvalidAccountData,
                 "Wrapper owner has a funded seat"
             )?;
-            let bids = state.get_bids();
-            let asks = state.get_asks();
+            let bids: BooksideReadOnly = state.get_bids();
+            let asks: BooksideReadOnly = state.get_asks();
             require!(
                 !bids
                     .iter::<RestingOrder>()
@@ -83,7 +90,7 @@ pub(crate) fn process_close(accounts: &[AccountView], data: &[u8]) -> ProgramRes
         }
     }
 
-    let collector_balance = collector
+    let collector_balance: u64 = collector
         .lamports()
         .checked_add(wrapper.lamports())
         .ok_or(ProgramError::ArithmeticOverflow)?;
