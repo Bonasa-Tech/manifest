@@ -5,11 +5,13 @@
  * Run with: yarn test:collect-wrapper-fees
  */
 import { PublicKey } from '@solana/web3.js';
+import { AccountRole } from '@solana/kit';
 import * as assert from 'node:assert/strict';
 import { WebSocketServer } from 'ws';
 import {
   PendingFillMarkets,
   createFillWatcher,
+  createCollectMessage,
   estimateBatchDefragCu,
   estimateDefragCu,
   isTransientNetworkError,
@@ -54,6 +56,30 @@ function wrapper(index: number, space: number): TestWrapper {
 }
 
 const tests: [string, () => void | Promise<void>][] = [
+  [
+    'a close uses the signing collector and every tracked market',
+    () => {
+      const target = wrapper(1, 1600);
+      const markets = [wrapper(2, 0).pubkey, wrapper(3, 0).pubkey];
+      const message = createCollectMessage(
+        [{ ...target, close: { markets, fallbackAmount: target.amount } }],
+        COLLECTOR,
+        '11111111111111111111111111111111',
+        0n,
+        true,
+      );
+      assert.equal(message.instructions.length, 1);
+      assert.deepEqual([...message.instructions[0].data!], [9]);
+      assert.deepEqual(message.instructions[0].accounts, [
+        { address: target.pubkey.toBase58(), role: AccountRole.WRITABLE },
+        { address: COLLECTOR.toBase58(), role: AccountRole.WRITABLE_SIGNER },
+        ...markets.map((market) => ({
+          address: market.toBase58(),
+          role: AccountRole.READONLY,
+        })),
+      ]);
+    },
+  ],
   [
     'a small wrapper no longer reserves a fiftieth of the budget',
     () => {

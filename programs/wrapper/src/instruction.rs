@@ -110,6 +110,13 @@ pub enum ManifestWrapperInstruction {
     #[account(0, writable, name = "wrapper_state", desc = "Wrapper state")]
     #[account(1, signer, name = "authority", desc = "Wrapper owner or the fee collector")]
     Defrag = 8,
+
+    /// Close the wrapper and transfer its lamports to the signing fee collector.
+    /// Pass every tracked market as a remaining account. The wrapper owner may
+    /// have no seat, or an empty seat with no resting orders, on each market.
+    #[account(0, writable, name = "wrapper_state", desc = "Wrapper state")]
+    #[account(1, writable, signer, name = "collector", desc = "Fee collector and rent recipient")]
+    Close = 9,
 }
 
 impl ManifestWrapperInstruction {
