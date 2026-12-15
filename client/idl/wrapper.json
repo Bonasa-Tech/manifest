@@ -664,6 +664,32 @@
         "type": "u8",
         "value": 8
       }
+    },
+    {
+      "name": "Close",
+      "accounts": [
+        {
+          "name": "wrapperState",
+          "isMut": true,
+          "isSigner": false,
+          "docs": [
+            "Wrapper state"
+          ]
+        },
+        {
+          "name": "collector",
+          "isMut": true,
+          "isSigner": true,
+          "docs": [
+            "Fee collector and rent recipient"
+          ]
+        }
+      ],
+      "args": [],
+      "discriminant": {
+        "type": "u8",
+        "value": 9
+      }
     }
   ],
   "types": [

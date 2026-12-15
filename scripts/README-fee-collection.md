@@ -74,6 +74,11 @@ One of `--wrapper`, `--all-public`, or `--markets` is required.
 - `--defrag` — prepend a wrapper Defrag to each Collect in the same
   transaction, so freed rent is swept with the fees. Requires the wrapper
   program at v3.0.25 or later.
+- `--close-wrappers` — with `--defrag`, simulate closing each selected wrapper
+  and collect its full balance if the close succeeds. Each close is sent
+  individually. Other wrappers continue through defrag and collection.
+  Requires a deployed wrapper program with Close support. Run without
+  `--execute` to preview eligibility.
 - `--tail-tighten` — include markets whose free tail can be truncated, not just
   those holding fees. Implies a minimum shrink of 1 block; see `--min-shrink`.
   Safe to run hourly — a sweep relocates nothing — but read the note above

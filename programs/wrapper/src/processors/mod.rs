@@ -1,5 +1,6 @@
 pub mod batch_upate;
 pub mod claim_seat;
+pub mod close;
 pub mod collect;
 pub mod create_wrapper;
 pub mod defrag;

@@ -1,4 +1,9 @@
-import { AccountInfo, Connection, PublicKey } from '@solana/web3.js';
+import {
+  AccountInfo,
+  Connection,
+  PublicKey,
+  TransactionInstruction,
+} from '@solana/web3.js';
 import { bignum } from '@metaplex-foundation/beet';
 import { publicKey as beetPublicKey } from '@metaplex-foundation/beet-solana';
 import { FIXED_WRAPPER_HEADER_SIZE, NIL } from './constants';
@@ -15,9 +20,15 @@ import {
 } from './wrapper/types';
 import { convertU128 } from './utils/numbers';
 import BN from 'bn.js';
-import { PROGRAM_ID as WRAPPER_PROGRAM_ID } from './wrapper';
+import {
+  createCloseInstruction,
+  PROGRAM_ID as WRAPPER_PROGRAM_ID,
+} from './wrapper';
 
 const WRAPPER_DISCRIMINANT = 1n;
+const WRAPPER_FEE_COLLECTOR = new PublicKey(
+  'B6dmr2UAn2wgjdm3T4N1Vjd8oPYRRTguByW7AEngkeL6',
+);
 
 /**
  * All data stored on a wrapper account.
@@ -149,6 +160,25 @@ export class Wrapper {
     }
     Wrapper.validateAccount(this.address, accountInfo);
     this.data = Wrapper.deserializeWrapperBuffer(accountInfo.data);
+  }
+
+  /**
+   * Transfer the wrapper's lamports to the signing fee collector. On each
+   * tracked market, the owner may have no seat or an empty seat with no orders.
+   */
+  public closeIx(collector = WRAPPER_FEE_COLLECTOR): TransactionInstruction {
+    const ix = createCloseInstruction({
+      wrapperState: this.address,
+      collector,
+    });
+    ix.keys.push(
+      ...this.data.marketInfos.map(({ market }) => ({
+        pubkey: market,
+        isSigner: false,
+        isWritable: false,
+      })),
+    );
+    return ix;
   }
 
   /**

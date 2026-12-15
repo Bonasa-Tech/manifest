@@ -348,6 +348,9 @@ function modifyIdlCore(programName) {
         case 'Collect': {
           break;
         }
+        case 'Close': {
+          break;
+        }
         case 'Defrag': {
           // The optional u32 relocation budget is raw trailing bytes, not a
           // Borsh arg; callers append it to the built instruction's data.

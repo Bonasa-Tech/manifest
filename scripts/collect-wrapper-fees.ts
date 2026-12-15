@@ -22,7 +22,11 @@ import { Connection, PublicKey } from '@solana/web3.js';
 import bs58 from 'bs58';
 import * as fs from 'fs';
 import WebSocket from 'ws';
-import { PROGRAM_ID as WRAPPER_PROGRAM_ID } from '../client/ts/src/wrapper';
+import {
+  closeInstructionDiscriminator,
+  PROGRAM_ID as WRAPPER_PROGRAM_ID,
+} from '../client/ts/src/wrapper';
+import { Wrapper } from '../client/ts/src/wrapperObj';
 import {
   DEFAULT_MAX_UNBACKED_SIMS,
   createUnbackedTracker,
@@ -381,6 +385,7 @@ type CollectableWrapper = {
   // (live blocks only), and the compute estimate for the defrag run.
   predictedSpace?: number;
   defragCu?: number;
+  close?: { markets: PublicKey[]; fallbackAmount: bigint };
 };
 
 type RpcResponse<T> = {
@@ -689,7 +694,10 @@ export function estimateBatchDefragCu(
   if (!withDefrag) return 0;
   return batch.reduce(
     (total, wrapper) =>
-      total + (wrapper.defragCu ?? estimateDefragCu(wrapper.space)),
+      total +
+      (wrapper.close
+        ? 0
+        : (wrapper.defragCu ?? estimateDefragCu(wrapper.space))),
     0,
   );
 }
@@ -701,13 +709,34 @@ export function createCollectMessage(
   lastValidBlockHeight: bigint,
   withDefrag: boolean = false,
 ) {
-  const instructions = batch.flatMap(({ pubkey }) =>
-    withDefrag
+  const instructions = batch.flatMap(({ pubkey, close }) =>
+    close
       ? [
-          createDefragInstruction(pubkey, collector),
-          createCollectInstruction(pubkey, collector),
+          {
+            accounts: [
+              {
+                address: address(pubkey.toBase58()),
+                role: AccountRole.WRITABLE,
+              },
+              {
+                address: address(collector.toBase58()),
+                role: AccountRole.WRITABLE_SIGNER,
+              },
+              ...close.markets.map((market) => ({
+                address: address(market.toBase58()),
+                role: AccountRole.READONLY,
+              })),
+            ],
+            programAddress: address(WRAPPER_PROGRAM_ID.toBase58()),
+            data: new Uint8Array([closeInstructionDiscriminator]),
+          },
         ]
-      : [createCollectInstruction(pubkey, collector)],
+      : withDefrag
+        ? [
+            createDefragInstruction(pubkey, collector),
+            createCollectInstruction(pubkey, collector),
+          ]
+        : [createCollectInstruction(pubkey, collector)],
   );
   return pipe(
     createTransactionMessage({ version: 1 }),
@@ -993,13 +1022,14 @@ function genericSerializedSize(
 async function simulateTransaction(
   encodedTransaction: string,
   sigVerify: boolean,
+  replaceRecentBlockhash = false,
 ): Promise<SimulationResult['value']> {
   const simulation = await rpc<SimulationResult>('simulateTransaction', [
     encodedTransaction,
     {
       commitment: 'confirmed',
       encoding: 'base64',
-      replaceRecentBlockhash: false,
+      replaceRecentBlockhash,
       sigVerify,
     },
   ]);
@@ -1049,6 +1079,8 @@ Options:
   --defrag                   Prepend a Defrag to each Collect (same transaction),
                              so freed rent is swept with the fees. Requires the
                              wrapper program to be at v3.0.25 or later.
+  --close-wrappers            With --defrag, close eligible wrappers and collect
+                             their full balance. Requires wrapper Close support.
   --max-wrappers-per-tx=N    Safety cap below the v1 maximum of ${V1_MAX_WRAPPERS}.
   --delay-ms=N               Delay between transactions (default ${DEFAULT_DELAY_MS}ms).
   --execute                  Submit; without this flag the command is read-only.
@@ -1120,6 +1152,7 @@ Environment:
   const execute = process.argv.includes('--execute');
   const allPublic = process.argv.includes('--all-public');
   const withDefrag = process.argv.includes('--defrag');
+  const closeWrappers = process.argv.includes('--close-wrappers');
   // Core-program phases. Opt-in, so every existing invocation is unchanged.
   const sweepMarkets = process.argv.includes('--markets');
   const filledSinceDefrag = process.argv.includes('--filled-since-defrag');
@@ -1148,6 +1181,9 @@ Environment:
   const wrapperOption = optionValue('wrapper');
   const coreOnly =
     (sweepMarkets || globalClean) && !allPublic && wrapperOption === undefined;
+  if (closeWrappers && (!withDefrag || coreOnly)) {
+    throw new Error('--close-wrappers requires --defrag and a wrapper target');
+  }
   if (tailTighten && !sweepMarkets) {
     throw new Error(
       '--tail-tighten applies to the market sweep; pass --markets as well',
@@ -1421,7 +1457,9 @@ Environment:
   }
 
   console.log(`Mode: ${execute ? 'EXECUTE' : 'DRY RUN'}`);
-  console.log(`Operation: ${withDefrag ? 'defrag + collect' : 'collect only'}`);
+  console.log(
+    `Operation: ${closeWrappers ? 'close or defrag + collect' : withDefrag ? 'defrag + collect' : 'collect only'}`,
+  );
   console.log('Transaction version: v1');
   console.log(
     `Target: ${selectedWrapper ? `single wrapper ${selectedWrapper.toBase58()}` : 'all public wrappers'}`,
@@ -1499,17 +1537,67 @@ Environment:
     ...new Set(annotated.map(({ predictedSpace }) => predictedSpace)),
   ];
   const rentByLength = await getRentExemptBalances(accountLengths);
-  const collectableWrappers: CollectableWrapper[] = annotated
-    .map(({ pubkey, account, data, predictedSpace }) => {
-      return {
-        pubkey: new PublicKey(pubkey),
-        trader: new PublicKey(data.subarray(8, 40)),
-        amount: BigInt(account.lamports) - rentByLength.get(predictedSpace)!,
-        space: account.space,
-        predictedSpace,
-        defragCu: withDefrag ? estimateDefragCu(account.space) : undefined,
-      };
-    })
+  const wrappers: CollectableWrapper[] = [];
+  let closures = 0;
+  if (closeWrappers) console.log('Simulating wrapper closures...');
+  for (const { pubkey, account, data, predictedSpace } of annotated) {
+    if (stopRequested) break;
+    const wrapper: CollectableWrapper = {
+      pubkey: new PublicKey(pubkey),
+      trader: new PublicKey(data.subarray(8, 40)),
+      amount: BigInt(account.lamports) - rentByLength.get(predictedSpace)!,
+      space: account.space,
+      predictedSpace,
+      defragCu: withDefrag ? estimateDefragCu(account.space) : undefined,
+    };
+    if (closeWrappers) {
+      let markets: PublicKey[] | undefined;
+      try {
+        markets = Wrapper.deserializeWrapperBuffer(data).marketInfos.map(
+          ({ market }) => market,
+        );
+      } catch (error) {
+        console.warn(`Cannot read markets for wrapper ${pubkey}:`, error);
+      }
+      if (markets !== undefined) {
+        const candidate: CollectableWrapper = {
+          ...wrapper,
+          amount: BigInt(account.lamports),
+          close: { markets, fallbackAmount: wrapper.amount },
+        };
+        if (
+          markets.length + 3 <= V1_MAX_ACCOUNT_ADDRESSES &&
+          (serializedSize([candidate], collectorPublicKey, withDefrag) ??
+            Infinity) <= V1_MAX_TRANSACTION_SIZE
+        ) {
+          // Use the on-chain seat and order checks, including markets whose
+          // wrapper-side cache still lists old seats or orders.
+          const transaction = compileTransaction(
+            createCollectMessage(
+              [candidate],
+              collectorPublicKey,
+              SIZE_CHECK_BLOCKHASH,
+              0n,
+              withDefrag,
+            ),
+          );
+          const simulation = await simulateTransaction(
+            getBase64EncodedWireTransaction(transaction),
+            false,
+            true,
+          );
+          if (simulation.err === null) {
+            wrappers.push(candidate);
+            closures += 1;
+            continue;
+          }
+        }
+      }
+    }
+    wrappers.push(wrapper);
+  }
+  if (closeWrappers) console.log(`${closures} wrappers eligible for close`);
+  const collectableWrappers = wrappers
     .filter(({ amount }) => amount > 0n)
     .sort((a, b) => (a.amount === b.amount ? 0 : a.amount > b.amount ? -1 : 1));
 
@@ -1523,12 +1611,12 @@ Environment:
     0n,
   );
   console.log(
-    `${collectableWrappers.length} wrappers have ${formatSOL(totalLamports)} SOL ${withDefrag ? 'recoverable by defrag + collect' : 'collectible'}`,
+    `${collectableWrappers.length} wrappers have ${formatSOL(totalLamports)} SOL recoverable`,
   );
   if (withDefrag) {
     const bytesFreed = collectableWrappers.reduce(
-      (sum, { space, predictedSpace }) =>
-        sum + (space - (predictedSpace ?? space)),
+      (sum, { space, predictedSpace, close }) =>
+        sum + (close ? 0 : space - (predictedSpace ?? space)),
       0,
     );
     console.log(
@@ -1539,10 +1627,12 @@ Environment:
   console.table(
     collectableWrappers
       .slice(0, tableLimit)
-      .map(({ pubkey, trader, amount, space, predictedSpace }) => ({
+      .map(({ pubkey, trader, amount, space, predictedSpace, close }) => ({
         wrapper: pubkey.toBase58(),
         trader: trader.toBase58(),
-        ...(withDefrag ? { bytes: space, defraggedBytes: predictedSpace } : {}),
+        ...(withDefrag
+          ? { bytes: space, remainingBytes: close ? 0 : predictedSpace }
+          : {}),
         recoverableSOL: formatSOL(amount),
       })),
   );
@@ -1552,12 +1642,19 @@ Environment:
     );
   }
 
-  const batches = packCollectTransactions(
-    collectableWrappers,
-    collectorPublicKey,
-    maxWrappersPerTransaction,
-    withDefrag,
-  );
+  // Isolate each close so a change in seat or order state cannot roll back
+  // other wrappers' collections in the same transaction.
+  const batches = [
+    ...collectableWrappers
+      .filter(({ close }) => close)
+      .map((wrapper) => [wrapper]),
+    ...packCollectTransactions(
+      collectableWrappers.filter(({ close }) => !close),
+      collectorPublicKey,
+      maxWrappersPerTransaction,
+      withDefrag,
+    ),
+  ];
   const batchSizes = batches.map((batch) => batch.length);
   const maximumWireSize = Math.max(
     ...batches.map(
@@ -1599,14 +1696,14 @@ Environment:
       }
       console.log(
         `Simulation passed: ${simulation.unitsConsumed ?? 'unknown'} CU, ${simulation.loadedAccountsDataSize ?? 'unknown'} loaded-account bytes${
-          withDefrag
+          withDefrag && !batches[0][0].close
             ? ` (budgeted ${estimateBatchDefragCu(batches[0], withDefrag)} CU)`
             : ''
         }`,
       );
     }
     console.log(
-      `\nDry run only. Re-run with ${withDefrag ? '--defrag ' : ''}${selectedWrapper ? `--wrapper=${selectedWrapper.toBase58()}` : '--all-public'} --execute to submit this exact target class.`,
+      `\nDry run only. Re-run with ${withDefrag ? '--defrag ' : ''}${closeWrappers ? '--close-wrappers ' : ''}${selectedWrapper ? `--wrapper=${selectedWrapper.toBase58()}` : '--all-public'} --execute to submit this exact target class.`,
     );
     return;
   }
@@ -1656,7 +1753,7 @@ Environment:
         const predictedCu: number = estimateBatchDefragCu(batch, withDefrag);
         console.log(
           `Simulation passed: ${simulation.unitsConsumed ?? 'unknown'} CU, ${simulation.loadedAccountsDataSize ?? 'unknown'} loaded-account bytes${
-            withDefrag ? ` (budgeted ${predictedCu} CU)` : ''
+            withDefrag && !batch[0].close ? ` (budgeted ${predictedCu} CU)` : ''
           }`,
         );
         if (stopRequested) break;
@@ -1749,6 +1846,20 @@ Environment:
       // A lone wrapper that cannot simulate is reported and left for a later
       // pass; the rest of the sweep continues.
       if (simulationFailed && !stopRequested) {
+        const wrapper = batch[0];
+        if (wrapper.close) {
+          const { fallbackAmount } = wrapper.close;
+          console.warn(
+            `  ${wrapper.pubkey.toBase58()} can no longer close; using normal defrag collection if it has recoverable fees or rent`,
+          );
+          if (fallbackAmount > 0n) {
+            queue[index] = [
+              { ...wrapper, amount: fallbackAmount, close: undefined },
+            ];
+            index -= 1;
+          }
+          continue;
+        }
         if (batch.length > 1) {
           const [first, second] = splitBatch(batch);
           console.warn(

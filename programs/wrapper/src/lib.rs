@@ -13,9 +13,9 @@ use hypertree::trace;
 use instruction::ManifestWrapperInstruction;
 use pinocchio::{account::AccountView, error::ProgramError, ProgramResult};
 use processors::{
-    batch_upate::process_batch_update, claim_seat::process_claim_seat, collect::process_collect,
-    create_wrapper::process_create_wrapper, defrag::process_defrag, deposit::process_deposit,
-    withdraw::process_withdraw,
+    batch_upate::process_batch_update, claim_seat::process_claim_seat, close::process_close,
+    collect::process_collect, create_wrapper::process_create_wrapper, defrag::process_defrag,
+    deposit::process_deposit, withdraw::process_withdraw,
 };
 use solana_program::{declare_id, pubkey::Pubkey};
 
@@ -103,6 +103,9 @@ pub fn process_instruction(
         }
         ManifestWrapperInstruction::Defrag => {
             process_defrag(program_id, accounts, data)?;
+        }
+        ManifestWrapperInstruction::Close => {
+            process_close(accounts, data)?;
         }
     }
 
