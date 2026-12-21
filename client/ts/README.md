@@ -398,6 +398,35 @@ const tx = new Transaction().add(...instructions);
 await sendAndConfirmTransaction(connection, tx, [trader]);
 ```
 
+### Prepare a V1 transaction for a wallet
+
+On a cluster with V1 support, pass the order instructions above to
+`buildV1Transaction`. This helper uses Solana Kit and returns an unsigned
+transaction. The wallet must support V1 and sign before the blockhash expires.
+
+```typescript
+import { buildV1Transaction } from '@bonasa-tech/manifest-sdk';
+import { createSolanaRpc } from '@solana/kit';
+
+const rpc = createSolanaRpc(connection.rpcEndpoint);
+const { value: lifetime } = await rpc.getLatestBlockhash().send();
+const transaction = await buildV1Transaction(instructions, {
+  payer: trader.publicKey,
+  lifetime,
+  priorityFeeLamports: 500n,
+  simulate: (wire) =>
+    rpc
+      .simulateTransaction(wire, { encoding: 'base64', sigVerify: false })
+      .send(),
+});
+```
+
+The priority fee is a total in lamports. Omit it to use the default.
+The helper simulates once and adds 10% to measured compute usage, capped
+at `computeUnitLimit` (default 1,400,000). Supply the budget through options.
+Legacy Compute Budget instructions, failed simulations and missing estimates
+stop preparation before signing.
+
 ### Complete Trading Loop Example
 
 ```typescript
