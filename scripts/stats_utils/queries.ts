@@ -174,8 +174,10 @@ export const CREATE_FILLS_COMPLETE_TABLE = `
     -- per-market, so one transaction routing through two markets can emit two
     -- fills with identical (taker_sequence_number, maker_sequence_number), and
     -- a key without market silently dropped the second leg (ON CONFLICT DO
-    -- NOTHING). The constraint name doubles as the backing index name, which
-    -- MIGRATE_FILLS_COMPLETE_UNIQUE_ADD_MARKET relies on for idempotence.
+    -- NOTHING). On the production database this key exists as a standalone
+    -- unique index of the same name (built by the since-removed one-off
+    -- migration, PR #819) rather than a table constraint; both satisfy
+    -- INSERT_FILL_COMPLETE's ON CONFLICT target, which infers by column list.
     CONSTRAINT unique_complete_fill_market UNIQUE (signature, market, taker_sequence_number, maker_sequence_number)
   )
 `;
@@ -213,63 +215,4 @@ export const CREATE_ALT_MARKETS_TABLE = `
 export const ALTER_MARKET_CHECKPOINTS_ADD_TIMESTAMPS = `
   ALTER TABLE market_checkpoints
   ADD COLUMN IF NOT EXISTS checkpoint_timestamps JSONB;
-`;
-
-// ONE-OFF MIGRATION (together with MIGRATE_FILLS_COMPLETE_DROP_OLD_UNIQUE and
-// dropOldFillsCompleteUnique in manifestStatsServer.ts): both statements are
-// no-ops once the production database is migrated - confirmed when
-// \d fills_complete shows unique_complete_fill_market and no
-// unique_complete_fill - and all three can be deleted then. Kept until no
-// pre-migration database might still boot this code.
-//
-// Replaces the old (signature, taker_sequence_number, maker_sequence_number)
-// dedup key with one that includes market - see the comment on
-// CREATE_FILLS_COMPLETE_TABLE. Two steps, run in this order by initDatabase:
-// build the new unique index first so there is no window where the table has
-// no dedup key, then drop the old market-less constraint. While the old
-// constraint exists it keeps rejecting the second leg of a multi-market
-// transaction; once INSERT_FILL_COMPLETE's ON CONFLICT target names the new
-// column set, that rejection surfaces as a unique-violation error (caught and
-// alerted per fill) instead of a silent no-op, so a failed or deferred drop
-// degrades loudly, not silently.
-//
-// On the production database the index MUST be pre-built by hand with zero
-// write blocking before deploying this code (a plain CREATE INDEX at startup
-// would hold a SHARE lock that blocks the still-running old instance's
-// inserts for the whole build):
-//
-//   CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS unique_complete_fill_market
-//     ON fills_complete (signature, market, taker_sequence_number, maker_sequence_number);
-//
-// then confirm indisvalid is true in pg_index before deploying (a failed
-// CONCURRENTLY build leaves an INVALID index behind; DROP INDEX CONCURRENTLY
-// and retry, because ON CONFLICT cannot use an invalid index as its arbiter
-// and IF NOT EXISTS here would skip rebuilding it). With the index in place
-// this statement is an instant catalog lookup. On a fresh database the
-// CREATE TABLE constraint already owns this index name, so it is a no-op
-// there too; the build only actually runs on an existing database that was
-// deployed without the manual step, where fills_complete is assumed small.
-export const MIGRATE_FILLS_COMPLETE_ADD_MARKET_INDEX = `
-  CREATE UNIQUE INDEX IF NOT EXISTS unique_complete_fill_market
-    ON fills_complete (signature, market, taker_sequence_number, maker_sequence_number);
-`;
-
-// The drop is metadata-only but needs an ACCESS EXCLUSIVE lock, and while the
-// ALTER waits for in-flight statements on fills_complete, every new query on
-// the table queues behind it - the classic ALTER TABLE pile-up. The old
-// instance is still serving during a deploy's startup, so cap the wait: if
-// the lock isn't granted within lock_timeout, the ALTER cancels and nothing
-// stays queued. Both statements travel in one simple-query message, so they
-// share one implicit transaction: SET LOCAL is valid there and expires with
-// it, on commit or rollback, leaving the pooled connection's lock_timeout at
-// its default either way. initDatabase retries a few times
-// and continues startup on failure rather than crash-looping the deploy; the
-// migration is idempotent, so a later restart finishes it. Do NOT drop the
-// old unique_complete_fill constraint by hand while the pre-migration server
-// is still running: its INSERT's ON CONFLICT target stops matching any index
-// the moment the constraint is gone and every live fill insert errors until
-// the new code is deployed.
-export const MIGRATE_FILLS_COMPLETE_DROP_OLD_UNIQUE = `
-  SET LOCAL lock_timeout = '2s';
-  ALTER TABLE fills_complete DROP CONSTRAINT IF EXISTS unique_complete_fill;
 `;

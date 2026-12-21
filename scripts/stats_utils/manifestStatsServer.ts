@@ -2524,60 +2524,11 @@ export class ManifestStatsServer {
         async () =>
           this.pool.query(queries.ALTER_MARKET_CHECKPOINTS_ADD_TIMESTAMPS),
       );
-      await this.executeQueryWithMetrics(
-        'MIGRATE_FILLS_COMPLETE_ADD_MARKET_INDEX',
-        async () =>
-          this.pool.query(queries.MIGRATE_FILLS_COMPLETE_ADD_MARKET_INDEX),
-      );
-      await this.dropOldFillsCompleteUnique();
-
       console.log('Database schema initialized');
     } catch (error) {
       console.error('Error initializing database:', error);
       throw error;
     }
-  }
-
-  /**
-   * ONE-OFF MIGRATION - deletable once production is migrated, see the note
-   * on MIGRATE_FILLS_COMPLETE_ADD_MARKET_INDEX in queries.ts.
-   *
-   * Drop the old market-less fills_complete dedup constraint, without ever
-   * stalling the table. The ALTER needs an ACCESS EXCLUSIVE lock; queries
-   * arriving while it waits queue behind it, so the statement carries a 2s
-   * lock_timeout (see MIGRATE_FILLS_COMPLETE_DROP_OLD_UNIQUE) and each failed
-   * attempt releases the queue. A deploy where the lock never frees starts up
-   * anyway: INSERT_FILL_COMPLETE's ON CONFLICT arbiter is the new index, so
-   * ingestion works with the old constraint still present - colliding
-   * multi-market legs error loudly instead of vanishing - and the next
-   * restart retries the idempotent drop.
-   */
-  private async dropOldFillsCompleteUnique(): Promise<void> {
-    const attempts: number = 5;
-    const retryDelayMs: number = 3000;
-    for (let attempt: number = 1; attempt <= attempts; attempt++) {
-      try {
-        await this.executeQueryWithMetrics(
-          'MIGRATE_FILLS_COMPLETE_DROP_OLD_UNIQUE',
-          async () =>
-            this.pool.query(queries.MIGRATE_FILLS_COMPLETE_DROP_OLD_UNIQUE),
-        );
-        return;
-      } catch (error) {
-        console.warn(
-          `Dropping unique_complete_fill timed out waiting for the table lock (attempt ${attempt}/${attempts}):`,
-          error,
-        );
-        if (attempt < attempts) {
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, retryDelayMs),
-          );
-        }
-      }
-    }
-    console.error(
-      'unique_complete_fill was not dropped; continuing startup. Colliding multi-market fills will error until a restart completes the migration.',
-    );
   }
 
   /**
