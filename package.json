@@ -1,6 +1,6 @@
 {
   "name": "@bonasa-tech/manifest-sdk",
-  "version": "0.2.53",
+  "version": "0.2.54",
   "files": [
     "dist/",
     "README.md",
@@ -45,6 +45,7 @@
     "@metaplex-foundation/beet": "^0.7.1",
     "@metaplex-foundation/rustbin": "^0.3.1",
     "@metaplex-foundation/solita": "^0.12.2",
+    "@solana/kit": "^8.0.0",
     "@solana/spl-token": "^0.4.8",
     "@solana/web3.js": "^1.99.0",
     "bn.js": "^5.2.1",
@@ -70,7 +71,6 @@
   "devDependencies": {
     "@cks-systems/manifest-sdk-old": "npm:@cks-systems/manifest-sdk@0.2.25",
     "@metaplex-foundation/js": "^0.20.1",
-    "@solana/kit": "^8.0.0",
     "@solana/spl-token-registry": "^0.2.4574",
     "@types/bn.js": "^5.1.1",
     "@types/chai": "^4.3.4",
