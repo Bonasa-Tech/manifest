@@ -11,6 +11,7 @@ import {
 } from '@solana/web3.js';
 
 const MAX_COMPUTE_UNITS = 1_400_000;
+const MAX_LOADED_ACCOUNTS_DATA_SIZE = 64 * 1024 * 1024;
 
 export interface V1TransactionOptions {
   payer: PublicKey;
@@ -19,6 +20,8 @@ export interface V1TransactionOptions {
   priorityFeeLamports?: bigint;
   /** Ceiling for both simulation and execution. Defaults to 1,400,000. */
   computeUnitLimit?: number;
+  /** Maximum loaded account data in bytes. Defaults to 16 MiB. */
+  loadedAccountsDataSizeLimit?: number;
   /** Simulate the unsigned transaction without checking signatures. */
   simulate: (wire: Base64EncodedWireTransaction) => Promise<{
     value: { err: unknown; unitsConsumed?: bigint };
@@ -37,6 +40,7 @@ export async function buildV1Transaction(
     lifetime,
     priorityFeeLamports,
     computeUnitLimit = MAX_COMPUTE_UNITS,
+    loadedAccountsDataSizeLimit = 16 * 1024 * 1024,
     simulate,
   }: V1TransactionOptions,
 ): Promise<Transaction & TransactionWithBlockhashLifetime> {
@@ -48,6 +52,15 @@ export async function buildV1Transaction(
     computeUnitLimit > MAX_COMPUTE_UNITS
   ) {
     throw new RangeError('computeUnitLimit must be between 1 and 1,400,000');
+  }
+  if (
+    !Number.isInteger(loadedAccountsDataSizeLimit) ||
+    loadedAccountsDataSizeLimit < 1 ||
+    loadedAccountsDataSizeLimit > MAX_LOADED_ACCOUNTS_DATA_SIZE
+  ) {
+    throw new RangeError(
+      'loadedAccountsDataSizeLimit must be an integer from 1 byte to 64 MiB',
+    );
   }
   if (
     priorityFeeLamports !== undefined &&
@@ -83,10 +96,9 @@ export async function buildV1Transaction(
     (tx) => kit.setTransactionMessageFeePayer(address(payer.toBase58()), tx),
     (tx) => kit.setTransactionMessageLifetimeUsingBlockhash(lifetime, tx),
     (tx) => kit.appendTransactionMessageInstructions(converted, tx),
-    // A batch can load several large markets before any instruction runs.
     (tx) =>
       kit.setTransactionMessageLoadedAccountsDataSizeLimit(
-        64 * 1024 * 1024,
+        loadedAccountsDataSizeLimit,
         tx,
       ),
     (tx) =>

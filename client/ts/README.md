@@ -414,6 +414,7 @@ const transaction = await buildV1Transaction(instructions, {
   payer: trader.publicKey,
   lifetime,
   priorityFeeLamports: 500n,
+  loadedAccountsDataSizeLimit: 8 * 1024 * 1024,
   simulate: (wire) =>
     rpc
       .simulateTransaction(wire, { encoding: 'base64', sigVerify: false })
@@ -426,6 +427,11 @@ The helper simulates once and adds 10% to measured compute usage, capped
 at `computeUnitLimit` (default 1,400,000). Supply the budget through options.
 Legacy Compute Budget instructions, failed simulations and missing estimates
 stop preparation before signing.
+
+The helper uses the same account data limit for simulation and signing.
+It defaults to 16 MiB. If a batch loads several large markets, raise
+`loadedAccountsDataSizeLimit` as needed. Pass a whole number of bytes
+from 1 through 64 MiB (67,108,864 bytes).
 
 ### Complete Trading Loop Example
 

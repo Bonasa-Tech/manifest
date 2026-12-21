@@ -62,7 +62,7 @@ describe('buildV1Transaction', () => {
     assert.deepEqual(probe.config, {
       priorityFeeLamports: 1234n,
       computeUnitLimit: 1_400_000,
-      loadedAccountsDataSizeLimit: 64 * 1024 * 1024,
+      loadedAccountsDataSizeLimit: 16 * 1024 * 1024,
     });
     assert.deepEqual(output, {
       ...probe,
@@ -82,6 +82,34 @@ describe('buildV1Transaction', () => {
       [payer.toBase58()]: null,
       [key(4).toBase58()]: null,
     });
+  });
+
+  it('keeps the requested account data limit in both V1 messages', async () => {
+    for (const loadedAccountsDataSizeLimit of [
+      1,
+      2_500_000,
+      64 * 1024 * 1024,
+    ]) {
+      const tx = await buildV1Transaction([instruction], {
+        payer,
+        lifetime,
+        loadedAccountsDataSizeLimit,
+        simulate: async (wire) => {
+          const probe = getTransactionDecoder().decode(
+            Uint8Array.from(Buffer.from(wire, 'base64')),
+          );
+          assert.equal(
+            decode(probe.messageBytes).config?.loadedAccountsDataSizeLimit,
+            loadedAccountsDataSizeLimit,
+          );
+          return { value: { err: null, unitsConsumed: 100n } };
+        },
+      });
+      assert.equal(
+        decode(tx.messageBytes).config?.loadedAccountsDataSizeLimit,
+        loadedAccountsDataSizeLimit,
+      );
+    }
   });
 
   it('caps headroom at the supplied ceiling', async () => {
@@ -114,6 +142,22 @@ describe('buildV1Transaction', () => {
       await rejects(
         buildV1Transaction([instruction], { ...options, computeUnitLimit }),
         /computeUnitLimit/,
+      );
+    }
+    for (const loadedAccountsDataSizeLimit of [
+      0,
+      -1,
+      1.5,
+      NaN,
+      Infinity,
+      64 * 1024 * 1024 + 1,
+    ]) {
+      await rejects(
+        buildV1Transaction([instruction], {
+          ...options,
+          loadedAccountsDataSizeLimit,
+        }),
+        /loadedAccountsDataSizeLimit/,
       );
     }
     for (const priorityFeeLamports of [-1n, 1n << 64n]) {
