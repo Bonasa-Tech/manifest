@@ -82,6 +82,10 @@ export class ManifestStatsServer {
   // Last price by market. Price is in atoms per atom.
   private lastPriceByMarket: Map<string, number> = new Map();
 
+  // BTC price in USD, refreshed on each checkpoint advance. 0 until the first
+  // successful refresh.
+  private coinGeckoBtcPrice: number = 0;
+
   // Pubkey to the number of taker & maker trades.
   private traderNumTakerTrades: Map<string, number> = new Map();
   private traderNumMakerTrades: Map<string, number> = new Map();
@@ -879,11 +883,11 @@ export class ManifestStatsServer {
         this.addTraderNotionalVolume(maker, 'maker', notionalVolume);
       }
     } else if (quoteMint === CBBTC_MINT || quoteMint === WBTC_MINT) {
-      const { cbbtcPrice } = this.getSolAndBtcPrices();
-      if (cbbtcPrice > 0) {
+      const { btcPrice } = this.getSolAndBtcPrices();
+      if (btcPrice > 0) {
         const notionalVolume =
           (safeAtomsToNumber(quoteAtoms) / 10 ** marketObject.quoteDecimals()) *
-          cbbtcPrice;
+          btcPrice;
 
         this.addTraderNotionalVolume(actualTaker, 'taker', notionalVolume);
         this.addTraderNotionalVolume(maker, 'maker', notionalVolume);
@@ -1043,6 +1047,7 @@ export class ManifestStatsServer {
    * Initialize at the start with a get program accounts.
    */
   async initialize(): Promise<void> {
+    await this.refreshBtcPrice();
     await this.loadState();
     await this.loadWrapperCache();
 
@@ -1249,6 +1254,8 @@ export class ManifestStatsServer {
    * Periodically save the volume so a 24 hour rolling volume can be calculated.
    */
   async advanceCheckpoints(): Promise<void> {
+    // Not awaited: a slow response must not delay the checkpoint.
+    void this.refreshBtcPrice();
     await this.fillMutex.runExclusive(async () => {
       console.log('Advancing checkpoints');
 
@@ -1349,8 +1356,8 @@ export class ManifestStatsServer {
     try {
       this.cachedNotionalJson = JSON.stringify(await this.getNotional());
     } catch (error) {
-      // Keep the last complete snapshot when the external BTC-price fallback
-      // fails. HTTP requests never retry this checkpoint-owned work.
+      // Keep the last complete snapshot. HTTP requests never retry this
+      // checkpoint-owned work.
       console.error('Failed to refresh cached notional response:', error);
     }
   }
@@ -1759,44 +1766,7 @@ export class ManifestStatsServer {
   async getNotional(): Promise<{ [market: string]: number }> {
     const notionalByMarket: { [market: string]: number } = {};
 
-    // Get SOL price for converting SOL-quoted volumes to USDC equivalent
-    const solPriceAtoms = this.lastPriceByMarket.get(SOL_USDC_MARKET);
-    const solUsdcMarket = this.markets.get(SOL_USDC_MARKET);
-    let solPrice = 0;
-    if (solPriceAtoms && solUsdcMarket) {
-      solPrice =
-        solPriceAtoms *
-        10 ** (solUsdcMarket.baseDecimals() - solUsdcMarket.quoteDecimals());
-    }
-
-    // Get CBBTC price for converting CBBTC-quoted volumes to USDC equivalent
-    const cbbtcPriceAtoms = this.lastPriceByMarket.get(CBBTC_USDC_MARKET);
-    const cbbtcUsdcMarket = this.markets.get(CBBTC_USDC_MARKET);
-    let cbbtcPrice = 0;
-    if (cbbtcPriceAtoms && cbbtcUsdcMarket) {
-      cbbtcPrice =
-        cbbtcPriceAtoms *
-        10 **
-          (cbbtcUsdcMarket.baseDecimals() - cbbtcUsdcMarket.quoteDecimals());
-    }
-
-    // Get WBTC price as fallback for BTC conversion
-    const wbtcPriceAtoms = this.lastPriceByMarket.get(WBTC_USDC_MARKET);
-    const wbtcUsdcMarket = this.markets.get(WBTC_USDC_MARKET);
-    let wbtcPrice = 0;
-    if (wbtcPriceAtoms && wbtcUsdcMarket) {
-      wbtcPrice =
-        wbtcPriceAtoms *
-        10 ** (wbtcUsdcMarket.baseDecimals() - wbtcUsdcMarket.quoteDecimals());
-    }
-
-    // Use whichever BTC price is available (prefer CBBTC, fallback to WBTC, then CoinGecko)
-    let btcPrice = cbbtcPrice > 0 ? cbbtcPrice : wbtcPrice;
-
-    // If no BTC price available from markets, fetch from CoinGecko
-    if (btcPrice === 0) {
-      btcPrice = await fetchBtcPriceFromCoinGecko();
-    }
+    const { solPrice, btcPrice } = this.getSolAndBtcPrices();
 
     const currentTimestamp = Math.floor(Date.now() / 1000);
     const twentyFourHoursAgo = currentTimestamp - ONE_DAY_SEC;
@@ -1860,33 +1830,41 @@ export class ManifestStatsServer {
   }
 
   /**
-   * Get normalized SOL and BTC prices
-   * @returns Object containing solPrice and cbbtcPrice (both normalized to USDC)
+   * Refresh the BTC price from CoinGecko. The BTC/USDC markets on Manifest are
+   * quiet, so their last price can be stale and is only a fallback. A failed
+   * refresh keeps the previous price.
    */
-  private getSolAndBtcPrices(): { solPrice: number; cbbtcPrice: number } {
-    let solPrice = 0;
-    let cbbtcPrice = 0;
-
-    // Get SOL price for converting SOL-quoted volumes to USDC equivalent
-    const solPriceAtoms = this.lastPriceByMarket.get(SOL_USDC_MARKET);
-    const solUsdcMarket = this.markets.get(SOL_USDC_MARKET);
-    if (solPriceAtoms && solUsdcMarket) {
-      solPrice =
-        solPriceAtoms *
-        10 ** (solUsdcMarket.baseDecimals() - solUsdcMarket.quoteDecimals());
+  private async refreshBtcPrice(): Promise<void> {
+    const price: number = await fetchBtcPriceFromCoinGecko();
+    if (price > 0) {
+      this.coinGeckoBtcPrice = price;
     }
+  }
 
-    // Get CBBTC price for converting CBBTC-quoted volumes to USDC equivalent
-    const cbbtcPriceAtoms = this.lastPriceByMarket.get(CBBTC_USDC_MARKET);
-    const cbbtcUsdcMarket = this.markets.get(CBBTC_USDC_MARKET);
-    if (cbbtcPriceAtoms && cbbtcUsdcMarket) {
-      cbbtcPrice =
-        cbbtcPriceAtoms *
-        10 **
-          (cbbtcUsdcMarket.baseDecimals() - cbbtcUsdcMarket.quoteDecimals());
+  /**
+   * Last price of a USDC market in USDC per base token, or 0 without a price.
+   */
+  private getLastUsdcPrice(marketPk: string): number {
+    const priceAtoms: number | undefined = this.lastPriceByMarket.get(marketPk);
+    const market: Market | undefined = this.markets.get(marketPk);
+    if (!priceAtoms || !market) {
+      return 0;
     }
+    return priceAtoms * 10 ** (market.baseDecimals() - market.quoteDecimals());
+  }
 
-    return { solPrice, cbbtcPrice };
+  /**
+   * Get normalized SOL and BTC prices
+   * @returns Object containing solPrice and btcPrice (both normalized to USDC)
+   */
+  private getSolAndBtcPrices(): { solPrice: number; btcPrice: number } {
+    return {
+      solPrice: this.getLastUsdcPrice(SOL_USDC_MARKET),
+      btcPrice:
+        this.coinGeckoBtcPrice ||
+        this.getLastUsdcPrice(CBBTC_USDC_MARKET) ||
+        this.getLastUsdcPrice(WBTC_USDC_MARKET),
+    };
   }
 
   /**
@@ -1908,13 +1886,13 @@ export class ManifestStatsServer {
     }
     this.lifetimeVolumeRefreshInFlight = true;
     try {
-      const { solPrice, cbbtcPrice } = this.getSolAndBtcPrices();
+      const { solPrice, btcPrice } = this.getSolAndBtcPrices();
       const marketProgramAccounts: GetProgramAccountsResponse =
         await ManifestClient.getMarketProgramAccounts(this.connection);
       this.cachedLifetimeVolume = getLifetimeVolumeForMarkets(
         marketProgramAccounts,
         solPrice,
-        cbbtcPrice,
+        btcPrice,
       );
       this.cachedVolumeJson = JSON.stringify(await this.getVolume());
     } catch (error) {
