@@ -72,12 +72,13 @@ export function chunks<T>(array: T[], size: number): T[][] {
 }
 
 /**
- * Fetch BTC price from CoinGecko as fallback
+ * Fetch BTC price from CoinGecko. Returns 0 when it is not available.
  */
 export async function fetchBtcPriceFromCoinGecko(): Promise<number> {
   try {
     const response = await fetch(
       'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd',
+      { signal: AbortSignal.timeout(10_000) },
     );
     const data = (await response.json()) as {
       bitcoin?: { usd?: number };
@@ -137,13 +138,13 @@ export async function sendDiscordNotification(
  * Calculate lifetime volume across all markets in USDC equivalent
  * @param marketProgramAccounts - Array of market program accounts
  * @param solPrice - SOL price in USDC (normalized)
- * @param cbbtcPrice - CBBTC price in USDC (normalized)
+ * @param btcPrice - BTC price in USDC (normalized)
  * @returns Total lifetime volume in USDC equivalent
  */
 export function getLifetimeVolumeForMarkets(
   marketProgramAccounts: GetProgramAccountsResponse,
   solPrice: number,
-  cbbtcPrice: number,
+  btcPrice: number,
 ): number {
   return marketProgramAccounts
     .map(
@@ -176,11 +177,11 @@ export function getLifetimeVolumeForMarkets(
           // Convert CBBTC/WBTC quote volume to USDC equivalent
           if (
             (quoteMint == CBBTC_MINT || quoteMint == WBTC_MINT) &&
-            cbbtcPrice > 0
+            btcPrice > 0
           ) {
             const cbbtcVolumeNormalized =
               Number(market.quoteVolume()) / 10 ** market.quoteDecimals();
-            return cbbtcVolumeNormalized * cbbtcPrice;
+            return cbbtcVolumeNormalized * btcPrice;
           }
 
           return 0;
