@@ -59,6 +59,12 @@ export const ORIGINATING_PROTOCOL_IDS = {
   HAWK3BVnwptKRFYfVoVGhBc2TYxpyG9jmAbkHeW9tyKE: 'hawkfi', // LP management signer
   Moook87DzJ25dELx3LXJ3dnu5a4ERVFwKo1PWWF4p7Y: 'cow',
   MfDuWeqSHEqTFVYZ7LoexgAK9dxk7cy4DFJWjWMGVWa: 'wintermute', // automated liquidity signer
+  // DiversiFi index vault: github.com/SolutioFi-io/diversifi-integration-guide
+  '3vyr9DRfMZb2KvUQdnps7YG3PY38XdguLBQaJ2DFkSxk': 'diversifi',
+  // DiabloArb executor: github.com/cryptodiablo/diabloarb/blob/main/AI_GUIDE.md
+  DiabLokxisGR8P4Qqp2QL6PmBhhVsdzPstCE4WoLxc5z: 'diabloarb',
+  // SatRush game and buybacks: satrush.io/tokenomics
+  satRushGBRY2vgapeTAkoxz26vL2cYqyPi6CnBj7Tco: 'satrush',
 } as const;
 
 /**

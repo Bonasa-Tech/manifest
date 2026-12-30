@@ -102,6 +102,44 @@ describe('program log attribution', () => {
     assert.equal(detectAggregatorFromKeys([carbium]), 'Carbium');
   });
 
+  it('identifies named sources separately from their swap routers', () => {
+    const jupiter = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
+    const dflow = 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH';
+    const throughRouters = [
+      [
+        '3vyr9DRfMZb2KvUQdnps7YG3PY38XdguLBQaJ2DFkSxk',
+        'diversifi',
+        jupiter,
+        'Jupiter',
+      ],
+      [
+        'DiabLokxisGR8P4Qqp2QL6PmBhhVsdzPstCE4WoLxc5z',
+        'diabloarb',
+        dflow,
+        'DFlow',
+      ],
+      [
+        'satRushGBRY2vgapeTAkoxz26vL2cYqyPi6CnBj7Tco',
+        'satrush',
+        jupiter,
+        'Jupiter',
+      ],
+    ];
+    for (const [program, source, router, aggregator] of throughRouters) {
+      assert.equal(
+        resolveOriginatingProtocol([program, router, MANIFEST]),
+        source,
+      );
+      assert.equal(
+        detectAggregatorFromKeys([program, router, MANIFEST]),
+        aggregator,
+      );
+      assert.isUndefined(
+        resolveOriginatingProtocol([router, MANIFEST], [], [program]),
+      );
+    }
+  });
+
   it('attributes protocols that sign rather than invoke', () => {
     // Relay's solver signs the transaction directly; it is never an invoked
     // program, so invoked program ids alone can never tag it.
