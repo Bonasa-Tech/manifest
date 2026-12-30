@@ -748,6 +748,20 @@ const run = async () => {
         }
       }
     })(),
+    // Hourly source activity monitoring - alerts when an aggregator or
+    // originating protocol that was sending volume goes silent
+    (async () => {
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        try {
+          await sleep(ONE_HOUR_SEC * 1_000);
+          await statsServer.checkHourlySourceActivity();
+        } catch (error) {
+          console.error('Error in source activity monitoring:', error);
+          await sleep(5_000);
+        }
+      }
+    })(),
   ]);
 };
 
