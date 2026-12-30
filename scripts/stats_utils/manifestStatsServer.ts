@@ -57,6 +57,7 @@ import { WebSocketManager } from './websocketManager';
 import { parseTransactionForFills } from './backfill';
 import { VolumeMonitor } from './volumeMonitor';
 import { MarketMakerMonitor } from './marketMakerMonitor';
+import { SourceActivityMonitor } from './sourceActivityMonitor';
 import { appendUniqueFill } from './fillRetention';
 import { aggregateTickers, MarketTicker } from './tickers';
 
@@ -263,6 +264,9 @@ export class ManifestStatsServer {
   // Market maker monitoring for alerts
   private marketMakerMonitor: MarketMakerMonitor;
 
+  // Per-source (aggregator/protocol) silence monitoring for alerts
+  private sourceActivityMonitor: SourceActivityMonitor;
+
   // Backfill runs arrive as a burst of per-signature requests (e.g. from
   // trade verification). Stats accumulate here and a single summary Discord
   // alert is sent once the burst has been quiet for the debounce interval,
@@ -356,6 +360,11 @@ export class ManifestStatsServer {
       process.env.TVL_DISCORD_WEBHOOK_URL,
       (): Map<string, number> => this.traderMakerNotionalVolume,
     );
+
+    // Initialize source activity monitor
+    this.sourceActivityMonitor = new SourceActivityMonitor(
+      process.env.TVL_DISCORD_WEBHOOK_URL,
+    );
   }
 
   /**
@@ -387,6 +396,14 @@ export class ManifestStatsServer {
    */
   async checkHourlyMarketMakerChanges(): Promise<void> {
     await this.marketMakerMonitor.checkHourlyChanges();
+  }
+
+  /**
+   * Check for sources (aggregators/protocols) that stopped sending volume.
+   * Should be called every hour.
+   */
+  async checkHourlySourceActivity(): Promise<void> {
+    await this.sourceActivityMonitor.checkHourly();
   }
 
   private initTraderPositionTracking(trader: string): void {
@@ -679,6 +696,25 @@ export class ManifestStatsServer {
           this.originatingProtocolQuoteVolume.inc(
             { protocol: fill.originatingProtocol ?? 'none', quote },
             quoteVolumeAtoms,
+          );
+
+          // Feed the source-silence monitor. A zero USD value (SOL price not
+          // yet known) still counts as activity.
+          const quoteVolumeTokens: number =
+            quoteVolumeAtoms / 10 ** marketObject.quoteDecimals();
+          const quoteVolumeUsdc: number =
+            quote === 'usdc'
+              ? quoteVolumeTokens
+              : quoteVolumeTokens * this.getSolPrice();
+          this.sourceActivityMonitor.recordFill(
+            'aggregator',
+            fill.aggregator ?? 'none',
+            quoteVolumeUsdc,
+          );
+          this.sourceActivityMonitor.recordFill(
+            'protocol',
+            fill.originatingProtocol ?? 'none',
+            quoteVolumeUsdc,
           );
         }
 
