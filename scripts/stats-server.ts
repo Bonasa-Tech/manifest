@@ -22,7 +22,10 @@ import {
   parseBoundedQueryInteger,
   positiveIntFromEnv,
 } from './stats_utils/httpValidation';
-import { createExpensiveQueryAdmission } from './stats_utils/httpAdmission';
+import {
+  createExpensiveQueryAdmission,
+  releaseAdmissionAfter,
+} from './stats_utils/httpAdmission';
 
 // Global error handlers to catch unhandled errors and log them before exit
 process.on('unhandledRejection', (reason, promise) => {
@@ -543,8 +546,12 @@ const run = async () => {
     res.send(statsServer.getTraders(true, limit));
   });
   app.get('/recentFills', recentFillsHandler);
-  app.get('/completeFills', expensiveQueryAdmission, completeFillsHandler);
-  app.get('/alts', expensiveQueryAdmission, altsHandler);
+  app.get(
+    '/completeFills',
+    expensiveQueryAdmission,
+    releaseAdmissionAfter(completeFillsHandler),
+  );
+  app.get('/alts', expensiveQueryAdmission, releaseAdmissionAfter(altsHandler));
   app.get('/notional', notionalHandler);
   app.get('/checkpoints', checkpointsHandler);
   app.get('/checkpointStatus', checkpointStatusHandler);
@@ -586,7 +593,9 @@ const run = async () => {
     res.send(pair);
   });
 
-  app.get('/events', expensiveQueryAdmission, (req, res) => {
+  // getGeckoEvents is synchronous today, but wrap it anyway so the slot
+  // accounting stays correct if it ever grows an await.
+  const eventsHandler: RequestHandler = (req, res) => {
     const fromBlock = parseInt(req.query.fromBlock as string);
     const toBlock = parseInt(req.query.toBlock as string);
     if (isNaN(fromBlock) || isNaN(toBlock)) {
@@ -610,7 +619,12 @@ const run = async () => {
       }
       throw error;
     }
-  });
+  };
+  app.get(
+    '/events',
+    expensiveQueryAdmission,
+    releaseAdmissionAfter(eventsHandler),
+  );
 
   // Add health check endpoint for Fly.io
   app.get('/health', (_req, res) => {

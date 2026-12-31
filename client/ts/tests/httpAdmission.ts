@@ -1,7 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { EventEmitter } from 'node:events';
 import type { Request, RequestHandler, Response } from 'express';
-import { createExpensiveQueryAdmission } from '../../../scripts/stats_utils/httpAdmission';
+import {
+  createExpensiveQueryAdmission,
+  releaseAdmissionAfter,
+} from '../../../scripts/stats_utils/httpAdmission';
 
 interface FakeResponse extends EventEmitter {
   statusCode: number;
@@ -44,14 +47,20 @@ function makeResponse(): FakeResponse {
 function send(
   admission: RequestHandler,
   ip: string = '1.2.3.4',
+  handler?: RequestHandler,
 ): { res: FakeResponse; admitted: () => boolean } {
   const req = { ip, socket: {} } as unknown as Request;
   const res = makeResponse();
   let admitted = false;
   admission(req, res as unknown as Response, () => {
     admitted = true;
+    handler?.(req, res as unknown as Response, () => {});
   });
   return { res, admitted: () => admitted };
+}
+
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 describe('expensive query admission', () => {
@@ -75,6 +84,44 @@ describe('expensive query admission', () => {
     assert.equal(second.admitted(), false);
 
     first.res.emit('close');
+    assert.equal(second.admitted(), true);
+  });
+
+  it('holds a disconnected request slot until its tracked work settles', async () => {
+    const admission = createExpensiveQueryAdmission({ maxConcurrent: 1 });
+    let finishQuery!: () => void;
+    const query = new Promise<void>((resolve) => (finishQuery = resolve));
+    const first = send(
+      admission,
+      '1.2.3.4',
+      releaseAdmissionAfter(() => query),
+    );
+    assert.equal(first.admitted(), true);
+
+    // The client hangs up while the query is still running. The slot must
+    // stay held, or abandoned requests stack queries past maxConcurrent.
+    first.res.emit('close');
+    const second = send(admission);
+    await flushMicrotasks();
+    assert.equal(second.admitted(), false);
+
+    finishQuery();
+    await flushMicrotasks();
+    assert.equal(second.admitted(), true);
+  });
+
+  it('releases the slot when the tracked work rejects', async () => {
+    const admission = createExpensiveQueryAdmission({ maxConcurrent: 1 });
+    const first = send(
+      admission,
+      '1.2.3.4',
+      releaseAdmissionAfter(() => Promise.reject(new Error('query failed'))),
+    );
+    assert.equal(first.admitted(), true);
+
+    first.res.emit('close');
+    await flushMicrotasks();
+    const second = send(admission);
     assert.equal(second.admitted(), true);
   });
 
