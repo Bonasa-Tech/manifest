@@ -1,5 +1,29 @@
 import type { RequestHandler, Response } from 'express';
 
+/**
+ * Work started by a route handler that must finish before the handler's
+ * admission slot can be reused, keyed by the response the slot was granted to.
+ */
+const pendingWork = new WeakMap<Response, Promise<unknown>>();
+
+/**
+ * Wrap a route handler so its admission slot is held until the handler's
+ * async work settles, not merely until the response ends. The response's
+ * 'close' event fires as soon as the client hangs up, but a database query
+ * the handler started keeps running; releasing on 'close' alone lets a burst
+ * of abandoned requests stack queries past maxConcurrent and drain the
+ * connection pool shared with ingestion (GHSA-w9p3-6hq5-q4mc).
+ *
+ * Every async handler registered behind the admission middleware must be
+ * wrapped, or its slot frees while its query still occupies the pool. A
+ * rejection is passed to next() and still releases the slot.
+ */
+export function releaseAdmissionAfter(handler: RequestHandler): RequestHandler {
+  return (req, res, next) => {
+    pendingWork.set(res, Promise.resolve(handler(req, res, next)).catch(next));
+  };
+}
+
 type ClientWindow = {
   startedAt: number;
   requests: number;
@@ -111,8 +135,20 @@ export function createExpensiveQueryAdmission({
           releaseSlot();
         }
       };
-      res.once('finish', release);
-      res.once('close', release);
+      // 'close' arrives the moment the client disconnects, which may be long
+      // before the handler's database query finishes. Wait for any work the
+      // handler registered via releaseAdmissionAfter before freeing the slot,
+      // so abandoned requests cannot exceed maxConcurrent in the database.
+      const releaseWhenWorkSettles = (): void => {
+        const work = pendingWork.get(res);
+        if (work === undefined) {
+          release();
+        } else {
+          void work.then(release, release);
+        }
+      };
+      res.once('finish', releaseWhenWorkSettles);
+      res.once('close', releaseWhenWorkSettles);
       next();
     };
 

@@ -14,7 +14,10 @@ import {
   CBBTC_USDC_MARKET,
   STABLECOIN_MINTS,
 } from './stats_utils/constants';
-import { createExpensiveQueryAdmission } from './stats_utils/httpAdmission';
+import {
+  createExpensiveQueryAdmission,
+  releaseAdmissionAfter,
+} from './stats_utils/httpAdmission';
 import {
   parseOptionalUnixTimestamp,
   validateUnixTimestampRange,
@@ -1144,96 +1147,104 @@ const setupAPI = (monitor: LiquidityMonitor) => {
   );
 
   // Market maker statistics with flexible time periods
-  app.get('/market-makers', async (req, res) => {
-    try {
-      const market = req.query.market as string;
-      const trader = req.query.trader as string;
-      const hours = boundedQueryInt(req.query.hours, 24, 24 * 31, 'hours');
-      const startTimestamp: number | undefined = parseOptionalUnixTimestamp(
-        req.query.start,
-        'start',
-      );
-      const endTimestamp: number | undefined = parseOptionalUnixTimestamp(
-        req.query.end,
-        'end',
-      );
-      validateUnixTimestampRange(
-        startTimestamp,
-        endTimestamp,
-        24 * 31 * 60 * 60,
-      );
-      const limit = boundedQueryInt(req.query.limit, 100, 1_000, 'limit');
+  app.get(
+    '/market-makers',
+    releaseAdmissionAfter(async (req, res) => {
+      try {
+        const market = req.query.market as string;
+        const trader = req.query.trader as string;
+        const hours = boundedQueryInt(req.query.hours, 24, 24 * 31, 'hours');
+        const startTimestamp: number | undefined = parseOptionalUnixTimestamp(
+          req.query.start,
+          'start',
+        );
+        const endTimestamp: number | undefined = parseOptionalUnixTimestamp(
+          req.query.end,
+          'end',
+        );
+        validateUnixTimestampRange(
+          startTimestamp,
+          endTimestamp,
+          24 * 31 * 60 * 60,
+        );
+        const limit = boundedQueryInt(req.query.limit, 100, 1_000, 'limit');
 
-      const stats = await monitor.getMarketMakerStats({
-        market,
-        trader,
-        hours,
-        startTimestamp,
-        endTimestamp,
-        limit,
-      });
+        const stats = await monitor.getMarketMakerStats({
+          market,
+          trader,
+          hours,
+          startTimestamp,
+          endTimestamp,
+          limit,
+        });
 
-      res.json({
-        data: stats,
-        meta: {
-          timeframe_hours: hours,
-          start_timestamp: startTimestamp,
-          end_timestamp: endTimestamp,
-          total_results: stats.length,
-          query_timestamp: new Date().toISOString(),
-        },
-      });
-    } catch (error) {
-      console.error('Error getting market maker stats:', error);
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  });
+        res.json({
+          data: stats,
+          meta: {
+            timeframe_hours: hours,
+            start_timestamp: startTimestamp,
+            end_timestamp: endTimestamp,
+            total_results: stats.length,
+            query_timestamp: new Date().toISOString(),
+          },
+        });
+      } catch (error) {
+        console.error('Error getting market maker stats:', error);
+        res.status(500).json({ error: 'Internal server error' });
+      }
+    }),
+  );
 
   // Market statistics
-  app.get('/markets', async (req, res) => {
-    try {
-      const stats = await monitor.getMarketStats();
-      res.json(stats);
-    } catch (error) {
-      console.error('Error getting market stats:', error);
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  });
+  app.get(
+    '/markets',
+    releaseAdmissionAfter(async (req, res) => {
+      try {
+        const stats = await monitor.getMarketStats();
+        res.json(stats);
+      } catch (error) {
+        console.error('Error getting market stats:', error);
+        res.status(500).json({ error: 'Internal server error' });
+      }
+    }),
+  );
 
   // Raw market maker data for custom queries
-  app.get('/market-makers/raw', async (req, res) => {
-    try {
-      const market = req.query.market as string;
-      const trader = req.query.trader as string;
-      const hours = boundedQueryInt(req.query.hours, 24, 24 * 31, 'hours');
-      const startTimestamp: number | undefined = parseOptionalUnixTimestamp(
-        req.query.start,
-        'start',
-      );
-      const endTimestamp: number | undefined = parseOptionalUnixTimestamp(
-        req.query.end,
-        'end',
-      );
-      validateUnixTimestampRange(
-        startTimestamp,
-        endTimestamp,
-        24 * 31 * 60 * 60,
-      );
-      const limit = boundedQueryInt(req.query.limit, 1_000, 5_000, 'limit');
+  app.get(
+    '/market-makers/raw',
+    releaseAdmissionAfter(async (req, res) => {
+      try {
+        const market = req.query.market as string;
+        const trader = req.query.trader as string;
+        const hours = boundedQueryInt(req.query.hours, 24, 24 * 31, 'hours');
+        const startTimestamp: number | undefined = parseOptionalUnixTimestamp(
+          req.query.start,
+          'start',
+        );
+        const endTimestamp: number | undefined = parseOptionalUnixTimestamp(
+          req.query.end,
+          'end',
+        );
+        validateUnixTimestampRange(
+          startTimestamp,
+          endTimestamp,
+          24 * 31 * 60 * 60,
+        );
+        const limit = boundedQueryInt(req.query.limit, 1_000, 5_000, 'limit');
 
-      // Build time filter - prioritize timestamps over hours
-      let timeFilter = '';
-      if (startTimestamp && endTimestamp) {
-        timeFilter = `timestamp >= to_timestamp(${startTimestamp}) AND timestamp <= to_timestamp(${endTimestamp})`;
-      } else if (startTimestamp) {
-        timeFilter = `timestamp >= to_timestamp(${startTimestamp})`;
-      } else if (endTimestamp) {
-        timeFilter = `timestamp <= to_timestamp(${endTimestamp})`;
-      } else {
-        timeFilter = `timestamp > NOW() - INTERVAL '${hours} hours'`;
-      }
+        // Build time filter - prioritize timestamps over hours
+        let timeFilter = '';
+        if (startTimestamp && endTimestamp) {
+          timeFilter = `timestamp >= to_timestamp(${startTimestamp}) AND timestamp <= to_timestamp(${endTimestamp})`;
+        } else if (startTimestamp) {
+          timeFilter = `timestamp >= to_timestamp(${startTimestamp})`;
+        } else if (endTimestamp) {
+          timeFilter = `timestamp <= to_timestamp(${endTimestamp})`;
+        } else {
+          timeFilter = `timestamp > NOW() - INTERVAL '${hours} hours'`;
+        }
 
-      let query = `
+        let query = `
         SELECT *,
           EXTRACT(EPOCH FROM timestamp) as timestamp_unix
         FROM market_maker_stats
@@ -1241,41 +1252,42 @@ const setupAPI = (monitor: LiquidityMonitor) => {
           AND total_notional_usd >= ${MIN_NOTIONAL_USD}
       `;
 
-      const params: any[] = [];
-      let paramIndex = 1;
+        const params: any[] = [];
+        let paramIndex = 1;
 
-      if (market) {
-        query += ` AND market = $${paramIndex}`;
-        params.push(market);
-        paramIndex++;
+        if (market) {
+          query += ` AND market = $${paramIndex}`;
+          params.push(market);
+          paramIndex++;
+        }
+
+        if (trader) {
+          query += ` AND trader = $${paramIndex}`;
+          params.push(trader);
+          paramIndex++;
+        }
+
+        query += ` ORDER BY timestamp DESC LIMIT $${paramIndex}`;
+        params.push(limit);
+
+        const result = await monitor.pool.query(query, params);
+
+        res.json({
+          data: result.rows,
+          meta: {
+            timeframe_hours: hours,
+            start_timestamp: startTimestamp,
+            end_timestamp: endTimestamp,
+            total_results: result.rows.length,
+            query_timestamp: new Date().toISOString(),
+          },
+        });
+      } catch (error) {
+        console.error('Error getting raw market maker data:', error);
+        res.status(500).json({ error: 'Internal server error' });
       }
-
-      if (trader) {
-        query += ` AND trader = $${paramIndex}`;
-        params.push(trader);
-        paramIndex++;
-      }
-
-      query += ` ORDER BY timestamp DESC LIMIT $${paramIndex}`;
-      params.push(limit);
-
-      const result = await monitor.pool.query(query, params);
-
-      res.json({
-        data: result.rows,
-        meta: {
-          timeframe_hours: hours,
-          start_timestamp: startTimestamp,
-          end_timestamp: endTimestamp,
-          total_results: result.rows.length,
-          query_timestamp: new Date().toISOString(),
-        },
-      });
-    } catch (error) {
-      console.error('Error getting raw market maker data:', error);
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  });
+    }),
+  );
 
   // Health check
   app.get('/health', (req, res) => {

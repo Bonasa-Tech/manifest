@@ -6,7 +6,10 @@ import { Pool } from 'pg';
 import express from 'express';
 import cors from 'cors';
 import { USDC_MINT, STABLECOIN_MINTS } from './stats_utils/constants';
-import { createExpensiveQueryAdmission } from './stats_utils/httpAdmission';
+import {
+  createExpensiveQueryAdmission,
+  releaseAdmissionAfter,
+} from './stats_utils/httpAdmission';
 import {
   parseOptionalUnixTimestamp,
   validateUnixTimestampRange,
@@ -485,89 +488,93 @@ const setupAPI = (monitor: MarketMakerLeaderboard) => {
    * - limit: max snapshots (default: 100)
    * - page: page number for pagination (default: 1)
    */
-  app.get('/snapshots', async (req, res) => {
-    try {
-      const boundedInt = (
-        value: unknown,
-        fallback: number,
-        maximum: number,
-        name: string,
-      ): number => {
-        if (value === undefined) return fallback;
-        const parsed = Number(value);
-        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maximum)
+  app.get(
+    '/snapshots',
+    releaseAdmissionAfter(async (req, res) => {
+      try {
+        const boundedInt = (
+          value: unknown,
+          fallback: number,
+          maximum: number,
+          name: string,
+        ): number => {
+          if (value === undefined) return fallback;
+          const parsed = Number(value);
+          if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maximum)
+            throw new RangeError(
+              `${name} must be an integer between 1 and ${maximum}`,
+            );
+          return parsed;
+        };
+        const hours = boundedInt(req.query.hours, 24, 24 * 31, 'hours');
+        const snapshotLimit = boundedInt(req.query.limit, 100, 500, 'limit');
+        const page = boundedInt(req.query.page, 1, 1_000, 'page');
+        const offset = (page - 1) * snapshotLimit;
+        if (offset > 10_000) {
           throw new RangeError(
-            `${name} must be an integer between 1 and ${maximum}`,
+            'page is too deep; narrow the time range or request at most 10000 prior snapshots',
           );
-        return parsed;
-      };
-      const hours = boundedInt(req.query.hours, 24, 24 * 31, 'hours');
-      const snapshotLimit = boundedInt(req.query.limit, 100, 500, 'limit');
-      const page = boundedInt(req.query.page, 1, 1_000, 'page');
-      const offset = (page - 1) * snapshotLimit;
-      if (offset > 10_000) {
-        throw new RangeError(
-          'page is too deep; narrow the time range or request at most 10000 prior snapshots',
+        }
+        const requestedStartTimestamp: number | undefined =
+          parseOptionalUnixTimestamp(req.query.start, 'start');
+        const requestedEndTimestamp: number | undefined =
+          parseOptionalUnixTimestamp(req.query.end, 'end');
+        const maximumRangeSeconds: number = 31 * 24 * 60 * 60;
+        const hasExplicitRange: boolean =
+          requestedStartTimestamp !== undefined ||
+          requestedEndTimestamp !== undefined;
+        const implicitEndTimestamp: number = Math.floor(Date.now() / 1000);
+        const endTimestamp: number | undefined = hasExplicitRange
+          ? (requestedEndTimestamp ?? implicitEndTimestamp)
+          : undefined;
+        const startTimestamp: number | undefined =
+          endTimestamp === undefined
+            ? undefined
+            : (requestedStartTimestamp ??
+              Math.max(1, endTimestamp - maximumRangeSeconds));
+        validateUnixTimestampRange(
+          startTimestamp,
+          endTimestamp,
+          maximumRangeSeconds,
         );
-      }
-      const requestedStartTimestamp: number | undefined =
-        parseOptionalUnixTimestamp(req.query.start, 'start');
-      const requestedEndTimestamp: number | undefined =
-        parseOptionalUnixTimestamp(req.query.end, 'end');
-      const maximumRangeSeconds: number = 31 * 24 * 60 * 60;
-      const hasExplicitRange: boolean =
-        requestedStartTimestamp !== undefined ||
-        requestedEndTimestamp !== undefined;
-      const implicitEndTimestamp: number = Math.floor(Date.now() / 1000);
-      const endTimestamp: number | undefined = hasExplicitRange
-        ? (requestedEndTimestamp ?? implicitEndTimestamp)
-        : undefined;
-      const startTimestamp: number | undefined =
-        endTimestamp === undefined
-          ? undefined
-          : (requestedStartTimestamp ??
-            Math.max(1, endTimestamp - maximumRangeSeconds));
-      validateUnixTimestampRange(
-        startTimestamp,
-        endTimestamp,
-        maximumRangeSeconds,
-      );
-      const startTime: Date | undefined =
-        startTimestamp === undefined
-          ? undefined
-          : new Date(startTimestamp * 1000);
-      const endTime: Date | undefined =
-        endTimestamp === undefined ? undefined : new Date(endTimestamp * 1000);
-      const market = req.query.market as string;
-      const trader = req.query.trader as string;
+        const startTime: Date | undefined =
+          startTimestamp === undefined
+            ? undefined
+            : new Date(startTimestamp * 1000);
+        const endTime: Date | undefined =
+          endTimestamp === undefined
+            ? undefined
+            : new Date(endTimestamp * 1000);
+        const market = req.query.market as string;
+        const trader = req.query.trader as string;
 
-      // Build time filter
-      let timeFilter = '';
-      const params: any[] = [];
-      let paramIndex = 1;
+        // Build time filter
+        let timeFilter = '';
+        const params: any[] = [];
+        let paramIndex = 1;
 
-      if (startTime && endTime) {
-        timeFilter = `os.timestamp >= $${paramIndex} AND os.timestamp <= $${paramIndex + 1}`;
-        params.push(startTime, endTime);
-        paramIndex += 2;
-      } else {
-        timeFilter = `os.timestamp > NOW() - INTERVAL '${hours} hours'`;
-      }
+        if (startTime && endTime) {
+          timeFilter = `os.timestamp >= $${paramIndex} AND os.timestamp <= $${paramIndex + 1}`;
+          params.push(startTime, endTime);
+          paramIndex += 2;
+        } else {
+          timeFilter = `os.timestamp > NOW() - INTERVAL '${hours} hours'`;
+        }
 
-      let additionalFilters = '';
-      if (market) {
-        additionalFilters += ` AND os.market = $${paramIndex}`;
-        params.push(market);
-        paramIndex++;
-      }
-      if (trader) {
-        additionalFilters += ` AND o.trader = $${paramIndex}`;
-        params.push(trader);
-        paramIndex++;
-      }
+        let additionalFilters = '';
+        if (market) {
+          additionalFilters += ` AND os.market = $${paramIndex}`;
+          params.push(market);
+          paramIndex++;
+        }
+        if (trader) {
+          additionalFilters += ` AND o.trader = $${paramIndex}`;
+          params.push(trader);
+          paramIndex++;
+        }
 
-      // First, get the snapshot IDs we want (limited by number of snapshots)
-      const snapshotQuery = `
+        // First, get the snapshot IDs we want (limited by number of snapshots)
+        const snapshotQuery = `
             SELECT DISTINCT os.id, os.timestamp
             FROM orderbook_snapshots os
             ${trader ? 'JOIN orders o ON os.id = o.snapshot_id' : ''}
@@ -575,68 +582,68 @@ const setupAPI = (monitor: MarketMakerLeaderboard) => {
             ORDER BY os.timestamp DESC
             LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
             `;
-      params.push(snapshotLimit, offset);
+        params.push(snapshotLimit, offset);
 
-      const snapshotResult = await monitor.pool.query(
-        snapshotQuery,
-        params.slice(0, paramIndex + 1),
-      );
-      const snapshotIds = snapshotResult.rows.map((row) => row.id);
+        const snapshotResult = await monitor.pool.query(
+          snapshotQuery,
+          params.slice(0, paramIndex + 1),
+        );
+        const snapshotIds = snapshotResult.rows.map((row) => row.id);
 
-      if (snapshotIds.length === 0) {
-        return res.json({
-          snapshots: [],
-          meta: {
-            timeframe_hours: hours,
-            filters: { market, trader },
-            pagination: {
-              page,
-              limit: snapshotLimit,
-              total_snapshots: 0,
+        if (snapshotIds.length === 0) {
+          return res.json({
+            snapshots: [],
+            meta: {
+              timeframe_hours: hours,
+              filters: { market, trader },
+              pagination: {
+                page,
+                limit: snapshotLimit,
+                total_snapshots: 0,
+              },
+              total_orders: 0,
+              query_timestamp: new Date().toISOString(),
             },
-            total_orders: 0,
-            query_timestamp: new Date().toISOString(),
-          },
-        });
-      }
+          });
+        }
 
-      // Get total count for pagination
-      let countQuery = `
+        // Get total count for pagination
+        let countQuery = `
     SELECT COUNT(DISTINCT os.id) as total
     FROM orderbook_snapshots os
     ${trader ? 'JOIN orders o ON os.id = o.snapshot_id' : ''}
     WHERE ${timeFilter}
     `;
 
-      // Build count query parameters (exclude limit and offset)
-      const countParams = [];
-      let countParamIndex = 1;
+        // Build count query parameters (exclude limit and offset)
+        const countParams = [];
+        let countParamIndex = 1;
 
-      // Add time parameters
-      if (startTime && endTime) {
-        countParams.push(startTime, endTime);
-        countParamIndex += 2;
-      }
+        // Add time parameters
+        if (startTime && endTime) {
+          countParams.push(startTime, endTime);
+          countParamIndex += 2;
+        }
 
-      // Add market filter if present
-      if (market) {
-        countQuery += ` AND os.market = $${countParamIndex}`;
-        countParams.push(market);
-        countParamIndex++;
-      }
+        // Add market filter if present
+        if (market) {
+          countQuery += ` AND os.market = $${countParamIndex}`;
+          countParams.push(market);
+          countParamIndex++;
+        }
 
-      // Add trader filter if present
-      if (trader) {
-        countQuery += ` AND o.trader = $${countParamIndex}`;
-        countParams.push(trader);
-        countParamIndex++;
-      }
+        // Add trader filter if present
+        if (trader) {
+          countQuery += ` AND o.trader = $${countParamIndex}`;
+          countParams.push(trader);
+          countParamIndex++;
+        }
 
-      const countResult = await monitor.pool.query(countQuery, countParams);
-      const totalSnapshots = parseInt(countResult.rows[0].total);
+        const countResult = await monitor.pool.query(countQuery, countParams);
+        const totalSnapshots = parseInt(countResult.rows[0].total);
 
-      // Then get all orders for those snapshots
-      const orderQuery = `
+        // Then get all orders for those snapshots
+        const orderQuery = `
         SELECT 
           os.id as snapshot_id,
           os.market,
@@ -657,104 +664,108 @@ const setupAPI = (monitor: MarketMakerLeaderboard) => {
         LIMIT 10000
       `;
 
-      const result = await monitor.pool.query(orderQuery, [snapshotIds]);
+        const result = await monitor.pool.query(orderQuery, [snapshotIds]);
 
-      // Transform flat results into compact nested structure
-      const snapshotsMap = new Map();
+        // Transform flat results into compact nested structure
+        const snapshotsMap = new Map();
 
-      for (const row of result.rows) {
-        const snapshotKey = `${row.snapshot_id}-${row.market}`;
+        for (const row of result.rows) {
+          const snapshotKey = `${row.snapshot_id}-${row.market}`;
 
-        if (!snapshotsMap.has(snapshotKey)) {
-          snapshotsMap.set(snapshotKey, {
-            snapshot_id: row.snapshot_id,
-            market: row.market,
-            timestamp: parseFloat(row.timestamp),
-            mid_price: row.mid_price ? parseFloat(row.mid_price) : null,
-            best_bid: row.best_bid ? parseFloat(row.best_bid) : null,
-            best_ask: row.best_ask ? parseFloat(row.best_ask) : null,
-            volume_24h_usd: parseFloat(row.volume_24h_usd),
-            bids: [],
-            asks: [],
-          });
+          if (!snapshotsMap.has(snapshotKey)) {
+            snapshotsMap.set(snapshotKey, {
+              snapshot_id: row.snapshot_id,
+              market: row.market,
+              timestamp: parseFloat(row.timestamp),
+              mid_price: row.mid_price ? parseFloat(row.mid_price) : null,
+              best_bid: row.best_bid ? parseFloat(row.best_bid) : null,
+              best_ask: row.best_ask ? parseFloat(row.best_ask) : null,
+              volume_24h_usd: parseFloat(row.volume_24h_usd),
+              bids: [],
+              asks: [],
+            });
+          }
+
+          const snapshot = snapshotsMap.get(snapshotKey);
+          const order = {
+            price: parseFloat(row.price),
+            quantity: parseFloat(row.quantity),
+            trader: row.trader,
+            value_usd: parseFloat(row.value_usd),
+          };
+
+          if (row.side === 'bid') {
+            snapshot.bids.push(order);
+          } else {
+            snapshot.asks.push(order);
+          }
         }
 
-        const snapshot = snapshotsMap.get(snapshotKey);
-        const order = {
-          price: parseFloat(row.price),
-          quantity: parseFloat(row.quantity),
-          trader: row.trader,
-          value_usd: parseFloat(row.value_usd),
-        };
+        const snapshots = Array.from(snapshotsMap.values());
 
-        if (row.side === 'bid') {
-          snapshot.bids.push(order);
-        } else {
-          snapshot.asks.push(order);
-        }
-      }
-
-      const snapshots = Array.from(snapshotsMap.values());
-
-      res.json({
-        snapshots,
-        meta: {
-          timeframe_hours: hours,
-          filters: { market, trader },
-          pagination: {
-            page,
-            limit: snapshotLimit,
-            total_snapshots: totalSnapshots,
-            total_pages: Math.ceil(totalSnapshots / snapshotLimit),
-            has_next: page * snapshotLimit < totalSnapshots,
-            has_prev: page > 1,
+        res.json({
+          snapshots,
+          meta: {
+            timeframe_hours: hours,
+            filters: { market, trader },
+            pagination: {
+              page,
+              limit: snapshotLimit,
+              total_snapshots: totalSnapshots,
+              total_pages: Math.ceil(totalSnapshots / snapshotLimit),
+              has_next: page * snapshotLimit < totalSnapshots,
+              has_prev: page > 1,
+            },
+            total_orders: result.rows.length,
+            query_timestamp: new Date().toISOString(),
           },
-          total_orders: result.rows.length,
-          query_timestamp: new Date().toISOString(),
-        },
-      });
-    } catch (error) {
-      console.error('Error getting snapshots:', error);
-      if (error instanceof RangeError) {
-        res.status(400).json({ error: error.message });
-        return;
+        });
+      } catch (error) {
+        console.error('Error getting snapshots:', error);
+        if (error instanceof RangeError) {
+          res.status(400).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({ error: 'Internal server error' });
       }
-      res.status(500).json({ error: 'Internal server error' });
-    }
-  });
+    }),
+  );
 
   /**
    * Health check and system status
    */
-  app.get('/health', async (req, res) => {
-    try {
-      const dbResult = await monitor.pool.query(
-        "SELECT COUNT(*) FROM orderbook_snapshots WHERE timestamp > NOW() - INTERVAL '1 hour'",
-      );
-      const recentSnapshots = parseInt(dbResult.rows[0].count);
+  app.get(
+    '/health',
+    releaseAdmissionAfter(async (req, res) => {
+      try {
+        const dbResult = await monitor.pool.query(
+          "SELECT COUNT(*) FROM orderbook_snapshots WHERE timestamp > NOW() - INTERVAL '1 hour'",
+        );
+        const recentSnapshots = parseInt(dbResult.rows[0].count);
 
-      const marketsResult = await monitor.pool.query(
-        "SELECT COUNT(DISTINCT market) FROM orderbook_snapshots WHERE timestamp > NOW() - INTERVAL '1 hour'",
-      );
-      const activeMarkets = parseInt(marketsResult.rows[0].count);
+        const marketsResult = await monitor.pool.query(
+          "SELECT COUNT(DISTINCT market) FROM orderbook_snapshots WHERE timestamp > NOW() - INTERVAL '1 hour'",
+        );
+        const activeMarkets = parseInt(marketsResult.rows[0].count);
 
-      res.json({
-        status: 'healthy',
-        timestamp: new Date().toISOString(),
-        metrics: {
-          recent_snapshots_1h: recentSnapshots,
-          active_markets_1h: activeMarkets,
-          total_markets_monitored: monitor.markets.size,
-          expected_snapshots_per_hour:
-            Math.ceil(60 / (SNAPSHOT_INTERVAL_MS / 60000)) *
-            monitor.markets.size,
-        },
-      });
-    } catch (error) {
-      console.error('Health check error:', error);
-      res.status(500).json({ status: 'unhealthy', error });
-    }
-  });
+        res.json({
+          status: 'healthy',
+          timestamp: new Date().toISOString(),
+          metrics: {
+            recent_snapshots_1h: recentSnapshots,
+            active_markets_1h: activeMarkets,
+            total_markets_monitored: monitor.markets.size,
+            expected_snapshots_per_hour:
+              Math.ceil(60 / (SNAPSHOT_INTERVAL_MS / 60000)) *
+              monitor.markets.size,
+          },
+        });
+      } catch (error) {
+        console.error('Health check error:', error);
+        res.status(500).json({ status: 'unhealthy', error });
+      }
+    }),
+  );
 
   return app;
 };
