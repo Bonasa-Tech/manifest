@@ -26,6 +26,7 @@ import {
   createExpensiveQueryAdmission,
   releaseAdmissionAfter,
 } from './stats_utils/httpAdmission';
+import { createRequestTimeout } from './stats_utils/requestTimeout';
 
 // Global error handlers to catch unhandled errors and log them before exit
 process.on('unhandledRejection', (reason, promise) => {
@@ -513,15 +514,7 @@ const run = async () => {
   app.use(httpMetrics);
 
   // Global timeout middleware - 30 second timeout for all requests
-  app.use((req, res, next) => {
-    res.setTimeout(30_000, () => {
-      console.error(`Request timeout: ${req.method} ${req.path} ${req.query}`);
-      if (!res.headersSent) {
-        res.status(503).send({ error: 'Request timeout' });
-      }
-    });
-    next();
-  });
+  app.use(createRequestTimeout(30_000));
 
   app.get('/tickers', tickersHandler);
   app.get('/metadata', metadataHandler);
